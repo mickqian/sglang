@@ -182,6 +182,26 @@ def test_gpu_preprocess_chunks_match_single_batch(monkeypatch):
     assert torch.equal(chunked_grids, whole_grids)
 
 
+def test_split_resize_keeps_sources_uint8_until_cpu_fallback(monkeypatch):
+    images = [(i, torch.full((3, 32, 24), i, dtype=torch.uint8)) for i in range(3)]
+    # two source images fit in the first chunk, one in the second
+    monkeypatch.setattr(kimi_k25, "_RESIZE_SOURCE_BATCH_BYTES", 2 * 3 * 32 * 24 * 5)
+    transfers = []
+    real_cpu = torch.Tensor.cpu
+
+    def record_cpu(tensor):
+        transfers.append((tensor.shape[0], tensor.dtype))
+        return real_cpu(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", record_cpu)
+    resized = kimi_k25._resize_images_by_source_shape(
+        images, 16, 12, max_gpu_resize_pixels=0
+    )
+    assert transfers == [(2, torch.uint8), (1, torch.uint8)]
+    for i, result in enumerate(resized):
+        torch.testing.assert_close(result, torch.full_like(result, i))
+
+
 def test_gpu_preprocess_chunks_count_source_bytes(monkeypatch):
     """Large sources with a small target are split by their own size, since
     each source is moved to the GPU and joined before it is resized."""
