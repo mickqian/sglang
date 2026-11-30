@@ -44,7 +44,12 @@ def test_request_budget_spans_threads_and_source_forms(tmp_path):
             assert pool.submit(media_io.get_image_bytes, data).result() == data
 
 
-def test_local_video_is_charged_once_by_each_loader(tmp_path):
+@pytest.mark.parametrize("restrict_directories", [False, True])
+def test_local_video_is_charged_once_by_each_loader(
+    tmp_path, monkeypatch, restrict_directories
+):
+    allowed = frozenset([str(tmp_path)]) if restrict_directories else None
+    monkeypatch.setattr(media_io, "_allowed_local_media_paths", allowed)
     path = tmp_path / "fixture.mp4"
     content = b"fixture media"
     path.write_bytes(content)
@@ -52,7 +57,8 @@ def test_local_video_is_charged_once_by_each_loader(tmp_path):
         assert media_io.get_video_bytes(path.as_uri()) == content
         assert budget.remaining == 0
     with media_budget(len(content)) as budget:
-        assert media_io._normalize_video_input(path.as_uri()) == str(path)
+        expected = content if restrict_directories else str(path)
+        assert media_io._normalize_video_input(path.as_uri()) == expected
         assert budget.remaining == 0
 
 
