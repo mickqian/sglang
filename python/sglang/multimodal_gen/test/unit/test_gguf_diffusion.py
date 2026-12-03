@@ -613,7 +613,11 @@ class TestGGUFIncompatibleOptions(unittest.TestCase):
             return _resolve_gguf_quant_load_spec(
                 gguf_file=str(self.gguf),
                 server_args=server_args,
-                model_cls=Mock(packed_modules_mapping=None),
+                model_cls=type(
+                    "Model",
+                    (),
+                    {"packed_modules_mapping": None, "param_names_mapping": {}},
+                ),
             )
 
     def test_accepts_tp_without_fsdp(self):
@@ -681,7 +685,11 @@ class TestGGUFIncompatibleOptions(unittest.TestCase):
             spec = _resolve_gguf_quant_load_spec(
                 gguf_file=str(self.gguf),
                 server_args=server_args,
-                model_cls=Mock(packed_modules_mapping=None),
+                model_cls=type(
+                    "Model",
+                    (),
+                    {"packed_modules_mapping": None, "param_names_mapping": {}},
+                ),
                 component_name="transformer",
             )
         self.assertEqual(spec.gguf_file, str(self.gguf))
@@ -1219,18 +1227,17 @@ class TestGGUFCommunityLayouts(unittest.TestCase):
         for tp_rank in (None, 0, 1):
             with self.subTest(tp_rank=tp_rank):
                 group = (
-                    None
+                    SimpleNamespace(world_size=1, rank_in_group=0)
                     if tp_rank is None
                     else SimpleNamespace(world_size=2, rank_in_group=tp_rank)
                 )
-                kwargs = {} if group is None else {"tp_group": group}
                 layer = MergedColumnParallelLinear(
                     64,
                     [64, 64],
                     bias=False,
                     quant_config=config,
                     prefix="layers.0.feed_forward.w13",
-                    **kwargs,
+                    tp_group=group,
                 )
                 self.assertIsInstance(layer.quant_method, GGUFMixedLinearMethod)
                 ((name, flat),) = gguf_runtime_weights(layout, config.selected)
