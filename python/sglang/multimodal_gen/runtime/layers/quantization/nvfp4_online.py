@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Online NVFP4 W4A4 for diffusion linears: ``--quantization nvfp4`` on a BF16 checkpoint.
+
+Weights load in their checkpoint dtype and are quantized after loading to E2M1
+with one E4M3 scale per 16 input elements and one FP32 scale per layer. Each
+call quantizes its activation the same way, taking the layer-level scale from
+that activation's absolute maximum, then runs the ModelOpt NVFP4 GEMM.
+
+Linears outside the repeated transformer blocks (patch, text and timestep
+embedders, the final projection) and the AdaLN modulation projections inside
+them keep their checkpoint precision; ``default_exclusion_reason`` documents
+why. ``--quantization-ignored-layers`` adds patterns on top of that rule.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+
+import torch
+from torch.nn import Parameter
+
+from sglang.multimodal_gen.runtime.layers.linear import (
+    LinearBase,
+    UnquantizedLinearMethod,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    ModelOptFp4LinearMethod,
+    _get_fp4_quantize_op,
+)
+from sglang.multimodal_gen.runtime.models.parameter import ModelWeightParameter
+from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.utils.common import copy_or_rebind_param
+
+logger = logging.getLogger(__name__)
+
+NVFP4_GROUP_SIZE = 16
+_FP4_MAX = 6.0
+_E4M3_MAX = 448.0
+
+# Projections that turn the timestep embedding into per-block scale, shift and
+# gate vectors. Every token of the block is modulated by their output, so their
+# error is not averaged out the way a token-wise GEMM's is.
+_MODULATION_NAME = re.compile(
+    r"(^|\.)(norm1|norm1_context|norm|norm_out|img_mod|txt_mod|"
+    r"adaLN_modulation|adaln_modulation|adaln_proj|modulation|mod)(\.|$)"
+)
+_BLOCK_INDEX = re.compile(r"(^|\.)\d+(\.|$)")
+
+
+def default_exclusion_reason(prefix: str) -> str | None:
+    """Return why ``prefix`` keeps its checkpoint precision, or None to quantize.
+
+    A DiT spends almost all of its GEMM FLOPs inside the repeated blocks, whose
+    module paths carry the block index. Everything else either runs on a
+    handful of rows (timestep and pooled-text MLPs) or maps between latent and
+    hidden space at the two ends of the network (patch embedding, final
+    projection), where quantization error is not diluted by later layers.
+    """
+    if not _BLOCK_INDEX.search(prefix):
+        return "outside blocks"
+    if _MODULATION_NAME.search(prefix):
+        return "modulation"
+    return None
+
+
+class NVFP4OnlineConfig(QuantizationConfig):
+    """Quantize BF16/FP16 linears to NVFP4 W4A4 after loading."""
+
+    def __init__(
+        self,
+        ignored_layers: list[str] | None = None,
+        default_exclusions: bool = True,
+    ) -> None:
+        super().__init__()
+        self.ignored_layers = ignored_layers or []
+        self.default_exclusions = default_exclusions
+        self.packed_modules_mapping: dict[str, list[str]] = {}
+        # Read by ModelOptFp4LinearMethod.
+        self.group_size = NVFP4_GROUP_SIZE
+        self.dynamic_input_scale = True
+        self.swap_weight_nibbles = False
+        self.checkpoint_weight_scale_layout = "linear"
+        self.selected: list[str] = []
+        self.skipped: dict[str, list[str]] = {}
+        self._processed = 0
+        self._bf16_bytes = 0
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "nvfp4"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 100
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> NVFP4OnlineConfig:
+        return cls(
+            ignored_layers=cls.get_from_keys_or(config, ["ignored_layers"], None)
+        )
+
+    def _skip(self, prefix: str, reason: str) -> UnquantizedLinearMethod:
+        self.skipped.setdefault(reason, []).append(prefix)
+        return UnquantizedLinearMethod()
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        if not isinstance(layer, LinearBase):
+            return None
+        if is_layer_skipped(
+            prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
+        ):
+            return self._skip(prefix, "ignored")
+        if self.default_exclusions:
+            reason = default_exclusion_reason(prefix)
+            if reason is not None:
+                return self._skip(prefix, reason)
+        if layer.input_size_per_partition % NVFP4_GROUP_SIZE:
+            return self._skip(prefix, f"input not a multiple of {NVFP4_GROUP_SIZE}")
+        self.selected.append(prefix)
+        return NVFP4OnlineLinearMethod(self)
+
+    def supports_input_partition(
+        self, prefix: str, input_size_per_partition: int
+    ) -> bool:
+        return input_size_per_partition % NVFP4_GROUP_SIZE == 0
+
+    def note_quantized(self, bf16_bytes: int) -> None:
+        self._processed += 1
+        self._bf16_bytes += bf16_bytes
+        if self._processed != len(self.selected):
+            return
+        logger.info(
+            "nvfp4: quantized %d linear layers (%.2f GiB of BF16 weights -> "
+            "%.2f GiB NVFP4); kept in BF16: %s",
+            self._processed,
+            self._bf16_bytes / 1024**3,
+            self._bf16_bytes * (0.5 + 1 / NVFP4_GROUP_SIZE) / 2 / 1024**3,
+            ", ".join(f"{len(v)} {k}" for k, v in self.skipped.items()) or "none",
+        )
+        for reason, prefixes in self.skipped.items():
+            logger.debug("nvfp4: kept in BF16 (%s): %s", reason, prefixes)
+
+
+def quantize_weight_nvfp4(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return packed E2M1 bytes, row-major E4M3 block scales and the FP32 scale."""
+    fp4_quantize = _get_fp4_quantize_op()
+    if fp4_quantize is None:
+        raise RuntimeError("Online NVFP4 needs flashinfer's fp4_quantize")
+    weight = weight.contiguous()
+    amax = torch.linalg.vector_norm(weight, ord=float("inf")).float()
+    weight_scale_2 = (amax / (_FP4_MAX * _E4M3_MAX)).clamp(min=1e-12).reshape(1)
+    packed, block_scales = fp4_quantize(
+        weight, 1.0 / weight_scale_2, is_sf_swizzled_layout=False
+    )
+    block_scales = block_scales.view(torch.float8_e4m3fn).reshape(
+        weight.shape[0], weight.shape[1] // NVFP4_GROUP_SIZE
+    )
+    return packed, block_scales, weight_scale_2
+
+
+class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
+    """Hold BF16 weights through loading, then hand NVFP4 ones to the GEMM path."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size
+        output_size_per_partition = sum(output_partition_sizes)
+        layer.logical_widths = output_partition_sizes
+        layer.input_size_per_partition = input_size_per_partition
+        layer.output_size_per_partition = output_size_per_partition
+        layer.params_dtype = params_dtype
+        weight = ModelWeightParameter(
+            data=torch.empty(
+                output_size_per_partition, input_size_per_partition, dtype=params_dtype
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=extra_weight_attrs.get("weight_loader"),
+        )
+        layer.register_parameter("weight", weight)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = layer.weight.data
+        bf16_bytes = weight.numel() * 2
+        packed, block_scales, weight_scale_2 = quantize_weight_nvfp4(weight)
+        del weight
+        copy_or_rebind_param(layer, "weight", packed)
+        layer.weight_scale_2 = Parameter(weight_scale_2, requires_grad=False)
+        # The activation scale is computed per call; alpha and input_scale_inv
+        # are placeholders the dynamic branch of apply() replaces.
+        layer.input_scale = Parameter(
+            torch.ones(1, dtype=torch.float32, device=packed.device),
+            requires_grad=False,
+        )
+        self._process_global_scales(layer)
+        self._process_backend_weights(layer, block_scales)
+        self.quant_config.note_quantized(bf16_bytes)
+
+
+__all__ = [
+    "NVFP4OnlineConfig",
+    "NVFP4OnlineLinearMethod",
+    "default_exclusion_reason",
+    "quantize_weight_nvfp4",
+]

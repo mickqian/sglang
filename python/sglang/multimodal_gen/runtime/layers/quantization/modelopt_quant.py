@@ -201,7 +201,8 @@ def _dynamic_nvfp4_input_scale(layer: torch.nn.Module, x: torch.Tensor) -> torch
     Row-parallel inputs are feature-sharded, so their maximum must be reduced
     across the TP group before each rank quantizes its local input partition.
     """
-    amax = x.abs().amax().float().clamp(min=1e-8)
+    # One read of x; x.abs().amax() would also write a full-size copy.
+    amax = torch.linalg.vector_norm(x, ord=float("inf")).float().clamp(min=1e-8)
     if getattr(layer, "input_is_parallel", False) and getattr(layer, "tp_size", 1) > 1:
         amax = layer.tp_group.all_reduce(amax, op=torch.distributed.ReduceOp.MAX)
     return (amax / (6.0 * 448.0)).reshape(1)
