@@ -129,7 +129,7 @@ class NVFP4OnlineConfig(QuantizationConfig):
             reason = default_exclusion_reason(prefix)
             if reason is not None:
                 return self._skip(prefix, reason)
-        if layer.input_size_per_partition % NVFP4_GROUP_SIZE:
+        if layer.input_size % NVFP4_GROUP_SIZE:
             return self._skip(prefix, f"input not a multiple of {NVFP4_GROUP_SIZE}")
         self.selected.append(prefix)
         return NVFP4OnlineLinearMethod(self)
