@@ -6,7 +6,8 @@ from __future__ import annotations
 import math
 import os
 import warnings
-from collections.abc import Callable, Generator
+from collections import defaultdict
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -222,6 +223,194 @@ def gguf_weights_iterator(
         yield metadata.param_name, _tensor_to_torch(tensor, metadata)
 
 
+WeightIterator = Iterator[tuple[str, torch.Tensor]]
+# Rewrites checkpoint tensors into the runtime layout. On a packed GGUF tensor
+# it may only select, reorder, or concatenate whole rows: each row holds whole
+# quantization blocks, so those are the operations that keep it decodable.
+RowConverter = Callable[[WeightIterator, Any], WeightIterator]
+
+
+@dataclass(frozen=True)
+class GGUFRuntimeLayout:
+    """Where each tensor of a GGUF file lands in the runtime model.
+
+    ``tensor_meta`` is keyed by runtime names (what quantization lookup asks
+    for) and also by checkpoint names; ``shard_plan`` lists checkpoint tensors
+    concatenated into one runtime parameter (Z-Image ``w1``/``w3`` -> ``w13``).
+    """
+
+    gguf_file: str
+    source_meta: dict[str, GGUFTensorMeta]
+    tensor_meta: dict[str, GGUFTensorMeta]
+    shard_plan: dict[str, tuple[str, int, int]]
+    convert: RowConverter | None = None
+    convert_context: Any = None
+
+
+def _converted_tensor_meta(
+    source_meta: dict[str, GGUFTensorMeta],
+    convert: RowConverter,
+    context: Any,
+) -> dict[str, GGUFTensorMeta]:
+    """Run ``convert`` on meta-device stand-ins to learn the converted layout."""
+    converted: dict[str, GGUFTensorMeta] = {}
+    for name, metadata in source_meta.items():
+        stand_in = torch.empty(
+            metadata.stored_shape, dtype=metadata.stored_dtype, device="meta"
+        )
+        for new_name, tensor in convert(iter([(name, stand_in)]), context):
+            shape = tuple(tensor.shape)
+            if metadata.is_packed:
+                if shape[1:] != metadata.stored_shape[1:]:
+                    raise ValueError(
+                        f"Converting GGUF tensor {name} to {new_name} changes its "
+                        "packed row width; only whole rows can be rearranged"
+                    )
+                logical_shape = (shape[0], *metadata.logical_shape[1:])
+                param_name = f"{new_name.removesuffix('.weight')}.qweight"
+            else:
+                logical_shape = shape
+                param_name = new_name
+            converted[new_name] = replace(
+                metadata,
+                logical_shape=logical_shape,
+                stored_shape=shape,
+                param_name=param_name,
+            )
+    return converted
+
+
+def _map_tensor_meta_to_runtime(
+    tensor_meta: dict[str, GGUFTensorMeta], mapping: dict
+) -> tuple[dict[str, GGUFTensorMeta], dict[str, tuple[str, int, int]]]:
+    """Key GGUF metadata by runtime names; return it with the fused-shard plan."""
+    from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+
+    map_name = get_param_names_mapping(mapping)
+    plain, fused = {}, defaultdict(dict)
+    for name, metadata in tensor_meta.items():
+        target, index, _ = map_name(name)
+        if index is None:
+            plain[name] = metadata
+        else:
+            fused[target][index] = (name, metadata)
+
+    layout = remap_gguf_tensor_meta(plain, lambda name: map_name(name)[0])
+    shard_plan = {}
+    for target, parts in fused.items():
+        metas = [parts[i][1] for i in sorted(parts)]
+        first = metas[0]
+        if len({(m.ggml_type, m.is_packed, m.logical_shape[1:]) for m in metas}) > 1:
+            raise ValueError(f"GGUF shards of {target} differ in type or width")
+        param_name = (
+            f"{target.removesuffix('.weight')}.qweight" if first.is_packed else target
+        )
+        layout[target] = replace(
+            first,
+            logical_shape=(
+                sum(m.logical_shape[0] for m in metas),
+                *first.logical_shape[1:],
+            ),
+            stored_shape=(
+                sum(m.stored_shape[0] for m in metas),
+                *first.stored_shape[1:],
+            ),
+            param_name=param_name,
+        )
+        for index, (name, metadata) in parts.items():
+            layout[name] = metadata
+            shard_plan[metadata.param_name] = (param_name, index, len(parts))
+    return layout, shard_plan
+
+
+def build_gguf_runtime_layout(
+    gguf_file: str,
+    mapping: dict,
+    *,
+    convert: RowConverter | None = None,
+    convert_context: Any = None,
+    dequantize_prefixes: tuple[str, ...] = (),
+) -> GGUFRuntimeLayout:
+    """Plan how a GGUF file's tensors become runtime parameters.
+
+    ``mapping`` is a ``param_names_mapping``; ``convert`` handles layouts a name
+    mapping cannot express, such as splitting a fused projection the runtime
+    model keeps separate.
+    """
+    source_meta = read_gguf_tensor_meta(gguf_file)
+    if dequantize_prefixes:
+        source_meta = {
+            name: (
+                replace(
+                    metadata,
+                    stored_shape=metadata.logical_shape,
+                    stored_dtype=torch.bfloat16,
+                    param_name=name,
+                    dequantize_on_load=True,
+                )
+                if metadata.is_quantized and name.startswith(dequantize_prefixes)
+                else metadata
+            )
+            for name, metadata in source_meta.items()
+        }
+    converted = (
+        _converted_tensor_meta(source_meta, convert, convert_context)
+        if convert is not None
+        else source_meta
+    )
+    tensor_meta, shard_plan = _map_tensor_meta_to_runtime(converted, mapping)
+    return GGUFRuntimeLayout(
+        gguf_file=gguf_file,
+        source_meta=source_meta,
+        tensor_meta=tensor_meta,
+        shard_plan=shard_plan,
+        convert=convert,
+        convert_context=convert_context,
+    )
+
+
+def gguf_runtime_weights(
+    layout: GGUFRuntimeLayout,
+    selected_prefixes: set[str],
+    key_filter: Callable[[str], bool] | None = None,
+) -> WeightIterator:
+    """Yield a GGUF file's tensors under runtime parameter names.
+
+    Shards in the plan are concatenated. A packed tensor whose layer was built
+    without the GGUF method (a plain ``nn.Linear``, or a layer the model keeps
+    unquantized) is decoded to BF16. ``selected_prefixes`` is read lazily, after
+    model construction has decided which layers use GGUF.
+    """
+    reader = _open_reader(layout.gguf_file)
+    weights: WeightIterator = (
+        (tensor.name, _tensor_to_torch(tensor, layout.source_meta[tensor.name]))
+        for tensor in reader.tensors
+        if key_filter is None or key_filter(tensor.name)
+    )
+    if layout.convert is not None:
+        weights = layout.convert(weights, layout.convert_context)
+
+    packed_types = {
+        m.param_name: m.weight_type for m in layout.tensor_meta.values() if m.is_packed
+    }
+    pending: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    for name, tensor in weights:
+        name = layout.tensor_meta[name].param_name
+        if name in layout.shard_plan:
+            name, index, total = layout.shard_plan[name]
+            pending[name][index] = tensor
+            if len(pending[name]) < total:
+                continue
+            parts = pending.pop(name)
+            tensor = torch.cat([parts[i] for i in range(total)])
+        prefix = name.removesuffix(".qweight")
+        if name in packed_types and prefix not in selected_prefixes:
+            gguf = _gguf_module()
+            value = gguf.dequantize(tensor.numpy(), packed_types[name])
+            name, tensor = f"{prefix}.weight", torch.from_numpy(value).bfloat16()
+        yield name, tensor
+
+
 def names_gguf_checkpoint(reference: str) -> bool:
     """Recognize an explicit local or Hub GGUF reference without downloading."""
     if not reference:
@@ -239,7 +428,11 @@ def names_gguf_checkpoint(reference: str) -> bool:
 
 
 __all__ = [
+    "GGUFRuntimeLayout",
     "GGUFTensorMeta",
+    "RowConverter",
+    "build_gguf_runtime_layout",
+    "gguf_runtime_weights",
     "gguf_weights_iterator",
     "names_gguf_checkpoint",
     "read_gguf_tensor_meta",
