@@ -15,9 +15,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
+    plan_auto_residency,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
     COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.runtime_residency import (
@@ -149,6 +151,83 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
             ),
             MIN_OOM_CORRECTION_BYTES,
         )
+
+
+def _shrunken_budget_report(**flags) -> RankResidencyReport:
+    """A resident DiT and a streamed text encoder after the budget shrank."""
+    gib = GIB_BYTES
+    resident = ResidencyTarget(
+        component_name="transformer",
+        residency_mode=RESIDENT,
+        target_resident_weight_bytes=10 * gib,
+        h2d_bytes_per_request=0,
+        current_placement=True,
+        permanent_residency=True,
+        target_residency_mode=RESIDENT,
+        target_device_weight_bytes=10 * gib,
+    )
+    streamed = ResidencyTarget(
+        component_name="transformer",
+        residency_mode=RESIDENT,
+        target_resident_weight_bytes=2 * gib,
+        h2d_bytes_per_request=-64 * gib,
+        target_layerwise_resident_layers=(4,),
+        active_device_delta_bytes=-8 * gib,
+        present_device_delta_bytes=-8 * gib,
+        inactive_device_delta_bytes=-8 * gib,
+        target_residency_mode=LAYERWISE_OFFLOAD,
+        target_device_weight_bytes=2 * gib,
+    )
+    text_encoder = ResidencyTarget(
+        component_name="text_encoder",
+        residency_mode=LAYERWISE_OFFLOAD,
+        target_resident_weight_bytes=0,
+        h2d_bytes_per_request=0,
+        target_layerwise_resident_layers=(0,),
+        current_placement=True,
+        target_residency_mode=LAYERWISE_OFFLOAD,
+    )
+    return RankResidencyReport(
+        rank=0,
+        budget_bytes=12 * gib,
+        estimated_peak_bytes=13 * gib,
+        target_workload_measured=True,
+        estimated_peak_bytes_by_phase={"text": 12 * gib, "denoise": 13 * gib},
+        active_components_by_phase={
+            "text": ("text_encoder", "transformer"),
+            "denoise": ("transformer",),
+        },
+        used_components_by_phase={
+            "text": ("text_encoder",),
+            "denoise": ("transformer",),
+        },
+        current_device_weight_bytes_by_component={"transformer": 10 * gib},
+        current_active_weight_bytes_by_component={
+            "transformer": 10 * gib,
+            "text_encoder": 7 * gib,
+        },
+        candidates=[resident, streamed, text_encoder],
+        **flags,
+    )
+
+
+class TestShrunkenBudgetPlanning(unittest.TestCase):
+    def test_measured_budget_demotes_without_charging_streamed_weights(self):
+        plan = plan_auto_residency(
+            reports=[_shrunken_budget_report(enforce_measured_budget=True)]
+        )
+        self.assertIsNone(plan.skip_reason)
+        self.assertEqual(
+            [change.option_key() for change in plan.changes],
+            ["transformer:stage:layers=4:pins="],
+        )
+
+    def test_static_feasibility_charges_every_component_in_full(self):
+        # the pre-warmup rule adds a full-weight phase for the streamed encoder
+        plan = plan_auto_residency(
+            reports=[_shrunken_budget_report(require_feasible_placement=True)]
+        )
+        self.assertIsNotNone(plan.skip_reason)
 
 
 class _Req(SimpleNamespace):
@@ -305,7 +384,8 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
 
         self.assertTrue(demoted)
         (planned,) = planner.call_args.kwargs["reports"]
-        self.assertTrue(planned.require_feasible_placement)
+        self.assertTrue(planned.enforce_measured_budget)
+        self.assertFalse(planned.require_feasible_placement)
         self.assertIsNone(planned.peak_allocation_limit_bytes)
         self.assertEqual(planned.phase_allocation_limit_bytes, {})
         self.assertEqual(planned.planning_headroom_correction_bytes, 3 * GIB_BYTES)

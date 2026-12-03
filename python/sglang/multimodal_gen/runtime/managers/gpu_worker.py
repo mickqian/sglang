@@ -2528,7 +2528,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             )
             report = msgspec.structs.replace(
                 report,
-                require_feasible_placement=True,
+                enforce_measured_budget=True,
                 peak_allocation_limit_bytes=None,
                 phase_allocation_limit_bytes={},
                 planning_headroom_correction_bytes=(
