@@ -165,11 +165,11 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
         )
 
         # the calibrated budget no longer vouches for this shape
-        self.assertGreater(
+        self.assertEqual(
             governor.shortfall_bytes(
-                units=UNITS, budget_bytes=int(22 * GIB_BYTES), margin_bytes=0
+                units=UNITS, budget_bytes=int(21.5 * GIB_BYTES), margin_bytes=0
             ),
-            0,
+            int(0.5 * GIB_BYTES),
         )
         # and restoring needs room for what the OOM showed, not the estimate
         self.assertFalse(
