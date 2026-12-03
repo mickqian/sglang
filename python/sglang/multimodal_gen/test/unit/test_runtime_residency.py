@@ -334,6 +334,27 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         self.assertEqual(kwargs["workload"].workload_units(), UNITS)
         worker._restore_runtime_residency.assert_not_called()
 
+    def test_a_failed_demotion_is_not_planned_again_at_the_same_budget(self):
+        worker = _runtime_worker()
+        budgets = iter([16, 16.5, 12, 18])
+        worker._auto_residency_budget_bytes = mock.Mock(
+            side_effect=lambda: int(next(budgets) * GIB_BYTES)
+        )
+        worker._demote_runtime_residency = mock.Mock(return_value=False)
+
+        with mock.patch.object(
+            gpu_worker_module,
+            "resolve_default_workload",
+            return_value=DefaultWorkload(
+                width=1024, height=1024, num_frames=1, num_inference_steps=8
+            ),
+        ):
+            for _ in range(4):
+                worker._adapt_runtime_residency(_req())
+
+        # 16 GiB fails; 16.5 and 12 GiB cannot do better; 18 GiB is worth a try
+        self.assertEqual(worker._demote_runtime_residency.call_count, 2)
+
     def test_demotion_plans_against_the_physical_budget_only(self):
         worker = _runtime_worker()
         worker.is_output_rank = True

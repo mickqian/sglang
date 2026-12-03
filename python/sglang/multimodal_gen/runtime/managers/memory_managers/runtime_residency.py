@@ -77,6 +77,8 @@ class RuntimeResidencyGovernor:
         self._measured_peaks: dict[int, int] = {}
         self._restore_streak = 0
         self.last_units: int | None = None
+        # (units, budget) at which the last demotion found nothing to apply
+        self._failed_demotion: tuple[int, int] | None = None
 
     @property
     def calibrated(self) -> bool:
@@ -104,6 +106,7 @@ class RuntimeResidencyGovernor:
         self.rounds = []
         self._measured_peaks = {}
         self._restore_streak = 0
+        self._failed_demotion = None
 
     def calibrated_peak_bytes(self, units: int) -> int | None:
         return estimate_default_workload_peak_bytes(
@@ -197,12 +200,30 @@ class RuntimeResidencyGovernor:
         self.rounds.append(applied)
         self._measured_peaks = {}
         self._restore_streak = 0
+        self._failed_demotion = None
 
     def take_rounds(self) -> list[list[AppliedResidencyChange]]:
         rounds, self.rounds = self.rounds, []
         self._measured_peaks = {}
         self._restore_streak = 0
+        self._failed_demotion = None
         return rounds
+
+    def record_failed_demotion(self, *, units: int, budget_bytes: int) -> None:
+        self._failed_demotion = (units, budget_bytes)
+
+    def demotion_known_to_fail(self, *, units: int, budget_bytes: int) -> bool:
+        """Whether planning again would repeat the last failed demotion.
+
+        Nothing changed that could make it succeed until the request grows
+        smaller or the budget grows back.
+        """
+        if self._failed_demotion is None:
+            return False
+        failed_units, failed_budget = self._failed_demotion
+        return units >= failed_units and budget_bytes <= failed_budget * (
+            1 + RESTORE_MARGIN_FRACTION
+        )
 
     def record_request_peak(self, *, units: int, peak_allocated_bytes: int) -> None:
         self.last_units = units

@@ -2457,16 +2457,21 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         shortfall_bytes = governor.shortfall_bytes(
             units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
         )
-        if shortfall_bytes > 0:
-            self._demote_runtime_residency(
-                workload=self._runtime_residency_workload(req),
-                correction_bytes=0,
-                reason=(
-                    f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
-                    f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the current "
-                    f"placement at {_shape_label(req)}"
-                ),
-            )
+        if shortfall_bytes <= 0 or governor.demotion_known_to_fail(
+            units=units, budget_bytes=budget_bytes
+        ):
+            return
+        if not self._demote_runtime_residency(
+            workload=self._runtime_residency_workload(req),
+            correction_bytes=0,
+            reason=(
+                f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
+                f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the current "
+                f"placement at {_shape_label(req)}"
+            ),
+        ):
+            # the request still runs; an OOM in it gets a corrected attempt
+            governor.record_failed_demotion(units=units, budget_bytes=budget_bytes)
 
     def _runtime_residency_margin_bytes(self, units: int) -> int:
         return max(
