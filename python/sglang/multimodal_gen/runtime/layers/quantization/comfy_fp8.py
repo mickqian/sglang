@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -236,7 +236,9 @@ def build_comfy_legacy_fp8_config(
 
 
 def comfy_legacy_fp8_weights(
-    safetensors_files: list[str], config: ComfyFp8Config
+    safetensors_files: list[str],
+    config: ComfyFp8Config,
+    key_filter: Callable[[str], bool] | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Checkpoint tensors, with FP8 weights decoded where no FP8 layer took them.
 
@@ -262,7 +264,9 @@ def comfy_legacy_fp8_weights(
                     scales[key.removesuffix(".scale_weight")] = checkpoint.get_tensor(
                         key
                     )
-    for name, tensor in safetensors_weights_iterator(safetensors_files):
+    for name, tensor in safetensors_weights_iterator(
+        safetensors_files, key_filter=key_filter
+    ):
         if name == "scaled_fp8":
             continue
         prefix = name.removesuffix(".weight").removesuffix(".scale_weight")
