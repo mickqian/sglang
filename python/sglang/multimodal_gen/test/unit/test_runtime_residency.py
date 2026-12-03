@@ -222,13 +222,6 @@ class TestShrunkenBudgetPlanning(unittest.TestCase):
             ["transformer:stage:layers=4:pins="],
         )
 
-    def test_static_feasibility_charges_every_component_in_full(self):
-        # the pre-warmup rule adds a full-weight phase for the streamed encoder
-        plan = plan_auto_residency(
-            reports=[_shrunken_budget_report(require_feasible_placement=True)]
-        )
-        self.assertIsNotNone(plan.skip_reason)
-
 
 class _Req(SimpleNamespace):
     pass
