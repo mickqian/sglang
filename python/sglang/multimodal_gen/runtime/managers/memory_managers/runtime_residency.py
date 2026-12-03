@@ -34,8 +34,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
 # and demotion do not trigger on the same budget.
 RESTORE_CONFIRMATIONS = 2
 RESTORE_MARGIN_FRACTION = 0.05
-# Allocations outside the measured peak (allocator rounding, library
-# workspaces) still need room when the measured reserved/allocated gap is 0.
+# Room for allocator rounding and library workspaces above the allocated
+# peak. Warmup's reserved/allocated gap is mostly reusable cache; charging it
+# demoted placements that fit (32 GiB card left with 2 GiB free), and a
+# placement that really needs more ends in an OOM that is retried lower.
 MIN_ALLOCATOR_MARGIN_BYTES = 256 * 1024**2
 # Demote-and-retry attempts for one request. The second attempt sees the
 # first attempt's corrected estimate, so a third is rarely more informative

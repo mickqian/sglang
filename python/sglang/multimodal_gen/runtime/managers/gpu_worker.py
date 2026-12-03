@@ -2473,7 +2473,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         governor = self._runtime_residency
         units = _probe_workload_units(req)
         budget_bytes = self._auto_residency_budget_bytes()
-        margin_bytes = self._runtime_residency_margin_bytes(units)
+        margin_bytes = MIN_ALLOCATOR_MARGIN_BYTES
         if governor.should_restore(
             units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
         ):
@@ -2498,14 +2498,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # the request still runs; an OOM in it gets a corrected attempt
             governor.record_failed_demotion(units=units, budget_bytes=budget_bytes)
 
-    def _runtime_residency_margin_bytes(self, units: int) -> int:
-        return max(
-            MIN_ALLOCATOR_MARGIN_BYTES,
-            estimate_allocator_headroom_bytes(
-                records=self._runtime_residency.records, target_units=units
-            ),
-        )
-
     def _restore_runtime_residency_if_free(self) -> None:
         """Restore while idle, so no request waits for the weights to move."""
         governor = self._runtime_residency
@@ -2519,7 +2511,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if governor.calibrated_placement_fits(
             units=units,
             budget_bytes=budget_bytes,
-            margin_bytes=self._runtime_residency_margin_bytes(units),
+            margin_bytes=MIN_ALLOCATOR_MARGIN_BYTES,
         ):
             self._restore_runtime_residency(budget_bytes)
 
