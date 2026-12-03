@@ -61,8 +61,18 @@ def default_exclusion_reason(prefix: str) -> str | None:
     hidden space at the two ends of the network (patch embedding, final
     projection), where quantization error is not diluted by later layers.
     """
+    import os  # WIP experiment hook, removed before the PR
+
+    mode = os.environ.get("G14_NVFP4_EXCLUDE", "default")
+    extra = [p for p in os.environ.get("G14_NVFP4_EXTRA_BF16", "").split(",") if p]
+    if any(re.search(p, prefix) for p in extra):
+        return "experiment"
+    if mode == "none":
+        return None
     if not _BLOCK_INDEX.search(prefix):
         return "outside blocks"
+    if mode == "outside":
+        return None
     if _MODULATION_NAME.search(prefix):
         return "modulation"
     return None
