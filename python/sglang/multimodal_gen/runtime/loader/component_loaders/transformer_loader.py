@@ -80,9 +80,9 @@ def _checkpoint_weights_iterator(quant_spec, safetensors_list, key_filter):
             key_filter=key_filter,
         )
     if getattr(quant_spec.quant_config, "legacy_runtime_prefixes", None):
-        if key_filter is not None:
-            raise ValueError("ComfyUI FP8 files do not support a checkpoint key filter")
-        return comfy_legacy_fp8_weights(safetensors_list, quant_spec.quant_config)
+        return comfy_legacy_fp8_weights(
+            safetensors_list, quant_spec.quant_config, key_filter=key_filter
+        )
     return None
 
 
