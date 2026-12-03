@@ -41,10 +41,15 @@ def _record(units_side: int, peak_gib: float, *, succeeded: bool = True):
     )
 
 
-def _governor(peak_gib: float = 20.0) -> RuntimeResidencyGovernor:
+def _governor(
+    peak_gib: float = 20.0, *, budget_gib: float = 22.0
+) -> RuntimeResidencyGovernor:
     governor = RuntimeResidencyGovernor()
     governor.calibrate(
-        [_record(1024, peak_gib)], constant_weight_bytes=int(8 * GIB_BYTES)
+        [_record(1024, peak_gib)],
+        constant_weight_bytes=int(8 * GIB_BYTES),
+        budget_bytes=int(budget_gib * GIB_BYTES),
+        default_units=UNITS,
     )
     return governor
 
@@ -75,6 +80,30 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
                 units=UNITS, budget_bytes=int(16 * GIB_BYTES), margin_bytes=0
             ),
             int(4 * GIB_BYTES),
+        )
+
+    def test_the_calibrated_budget_is_trusted_for_the_default_workload(self):
+        # warmup ran the placement at this budget although the estimate is larger
+        governor = _governor(25.0, budget_gib=22.0)
+
+        self.assertEqual(
+            governor.shortfall_bytes(
+                units=UNITS, budget_bytes=int(21.5 * GIB_BYTES), margin_bytes=0
+            ),
+            0,
+        )
+        # a larger request, or a co-tenant taking VRAM, is checked again
+        self.assertGreater(
+            governor.shortfall_bytes(
+                units=2 * UNITS, budget_bytes=int(22 * GIB_BYTES), margin_bytes=0
+            ),
+            0,
+        )
+        self.assertEqual(
+            governor.shortfall_bytes(
+                units=UNITS, budget_bytes=int(18 * GIB_BYTES), margin_bytes=0
+            ),
+            int(7 * GIB_BYTES),
         )
 
     def test_requests_on_the_current_placement_replace_the_estimate(self):

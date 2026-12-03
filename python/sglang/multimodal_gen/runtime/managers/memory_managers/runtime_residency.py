@@ -61,11 +61,18 @@ class RuntimeResidencyGovernor:
     ``records`` describe the calibrated placement. Runtime rounds only lower
     device memory, so planning a further round from those records overstates
     the current usage and errs toward moving more weights off the device.
+
+    Like the startup planner, the governor trusts the calibrated placement for
+    the default workload at the budget it was calibrated with, even where the
+    extrapolated peak exceeds that budget: warmup ran it, and video warmups
+    are shorter than the request they stand for.
     """
 
     def __init__(self) -> None:
         self.records: list[WarmupMemoryRecord] = []
         self.constant_weight_bytes = 0
+        self.calibrated_budget_bytes = 0
+        self.trusted_units = 0
         self.rounds: list[list[AppliedResidencyChange]] = []
         self._measured_peaks: dict[int, int] = {}
         self._restore_streak = 0
@@ -80,10 +87,20 @@ class RuntimeResidencyGovernor:
         return bool(self.rounds)
 
     def calibrate(
-        self, records: list[WarmupMemoryRecord], *, constant_weight_bytes: int
+        self,
+        records: list[WarmupMemoryRecord],
+        *,
+        constant_weight_bytes: int,
+        budget_bytes: int,
+        default_units: int | None,
     ) -> None:
         self.records = list(records)
         self.constant_weight_bytes = constant_weight_bytes
+        self.calibrated_budget_bytes = budget_bytes
+        self.trusted_units = max(
+            [default_units or 0]
+            + [record.workload_units() for record in records if record.succeeded]
+        )
         self.rounds = []
         self._measured_peaks = {}
         self._restore_streak = 0
@@ -128,10 +145,17 @@ class RuntimeResidencyGovernor:
         The margin is the allocator's own overhead, not the planner's reserve:
         a placement calibrated close to the budget still fits it.
         """
+        if not self.rounds and self._calibrated_budget_holds(units, budget_bytes):
+            return 0
         expected = self.expected_peak_bytes(units)
         if expected is None:
             return 0
         return max(0, expected + margin_bytes - budget_bytes)
+
+    def _calibrated_budget_holds(self, units: int, budget_bytes: int) -> bool:
+        return units <= self.trusted_units and budget_bytes >= (
+            self.calibrated_budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+        )
 
     def oom_correction_bytes(
         self, *, units: int, observed_peak_bytes: int, failed_bytes: int
@@ -149,6 +173,8 @@ class RuntimeResidencyGovernor:
     def calibrated_placement_fits(
         self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> bool:
+        if units <= self.trusted_units and budget_bytes >= self.calibrated_budget_bytes:
+            return True
         calibrated = self.calibrated_peak_bytes(units)
         if calibrated is None:
             return False

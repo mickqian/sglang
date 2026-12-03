@@ -436,6 +436,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # The last placement-describing warmup records consumed by a round,
         # handed to the runtime governor once the server serves requests.
         self._auto_residency_consumed_records: list[WarmupMemoryRecord] = []
+        self._auto_residency_consumed_budget_bytes = 0
         self._runtime_residency = RuntimeResidencyGovernor()
         self._runtime_residency_initialized = False
         # (failed allocation bytes, allocated peak) of the last forward OOM
@@ -2075,6 +2076,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     include_candidates=not validate_only,
                 )
             )
+            self._auto_residency_consumed_budget_bytes = local_report.budget_bytes
         except Exception as e:
             logger.warning(
                 "Auto residency: rank %d could not build its report: %s",
@@ -2401,7 +2403,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ):
                 weights = component_runtime_weight_bytes(self._auto_residency_modules())
                 self._runtime_residency.calibrate(
-                    records, constant_weight_bytes=max(weights.values(), default=0)
+                    records,
+                    constant_weight_bytes=max(weights.values(), default=0),
+                    budget_bytes=(
+                        self._auto_residency_consumed_budget_bytes
+                        or self._auto_residency_budget_bytes()
+                    ),
+                    default_units=resolve_default_workload(
+                        self.server_args
+                    ).workload_units(),
                 )
         return self._runtime_residency.calibrated
 
