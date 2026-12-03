@@ -36,6 +36,10 @@ class GGUFTensorMeta:
     stored_dtype: torch.dtype
     param_name: str
     dequantize_on_load: bool = False
+    # A fused runtime weight whose checkpoint shards use different GGML types
+    # (per-tensor "dynamic" quants do this): each shard's metadata in row
+    # order. Packed shards are then stored back to back as flat bytes.
+    shards: tuple[GGUFTensorMeta, ...] = ()
 
     @property
     def weight_type(self) -> WeightType:
@@ -299,28 +303,82 @@ def _map_tensor_meta_to_runtime(
     shard_plan = {}
     for target, parts in fused.items():
         metas = [parts[i][1] for i in sorted(parts)]
-        first = metas[0]
-        if len({(m.ggml_type, m.is_packed, m.logical_shape[1:]) for m in metas}) > 1:
-            raise ValueError(f"GGUF shards of {target} differ in type or width")
-        param_name = (
-            f"{target.removesuffix('.weight')}.qweight" if first.is_packed else target
-        )
-        layout[target] = replace(
+        layout[target] = _fused_tensor_meta(target, metas)
+        for index, (name, metadata) in parts.items():
+            layout[name] = metadata
+            shard_plan[metadata.param_name] = (
+                layout[target].param_name,
+                index,
+                len(parts),
+            )
+    return layout, shard_plan
+
+
+def _fused_tensor_meta(target: str, metas: list[GGUFTensorMeta]) -> GGUFTensorMeta:
+    first = metas[0]
+    if len({m.logical_shape[1:] for m in metas}) > 1:
+        raise ValueError(f"GGUF shards of {target} differ in width")
+    logical_shape = (sum(m.logical_shape[0] for m in metas), *first.logical_shape[1:])
+    packed_name = f"{target.removesuffix('.weight')}.qweight"
+    if len({(m.ggml_type, m.is_packed) for m in metas}) == 1:
+        return replace(
             first,
-            logical_shape=(
-                sum(m.logical_shape[0] for m in metas),
-                *first.logical_shape[1:],
-            ),
+            logical_shape=logical_shape,
             stored_shape=(
                 sum(m.stored_shape[0] for m in metas),
                 *first.stored_shape[1:],
             ),
-            param_name=param_name,
+            param_name=packed_name if first.is_packed else target,
         )
-        for index, (name, metadata) in parts.items():
-            layout[name] = metadata
-            shard_plan[metadata.param_name] = (param_name, index, len(parts))
-    return layout, shard_plan
+    if all(m.is_packed for m in metas):
+        return replace(
+            first,
+            logical_shape=logical_shape,
+            stored_shape=(sum(math.prod(m.stored_shape) for m in metas),),
+            param_name=packed_name,
+            shards=tuple(metas),
+        )
+    # Packed and plain shards cannot share one packed parameter: decode all.
+    return replace(
+        first,
+        ggml_type=_GGML_BF16,
+        logical_shape=logical_shape,
+        stored_shape=logical_shape,
+        stored_dtype=torch.bfloat16,
+        param_name=target,
+        shards=tuple(metas),
+    )
+
+
+def decode_packed_gguf(tensor: torch.Tensor, metadata: GGUFTensorMeta) -> torch.Tensor:
+    """Dequantize a packed (possibly mixed-type) GGUF weight to BF16 on the host."""
+    gguf = _gguf_module()
+    if not metadata.shards:
+        return torch.from_numpy(
+            gguf.dequantize(tensor.numpy(), metadata.weight_type)
+        ).bfloat16()
+    parts, offset = [], 0
+    for shard in metadata.shards:
+        size = math.prod(shard.stored_shape)
+        rows = tensor.reshape(-1)[offset : offset + size].reshape(shard.stored_shape)
+        parts.append(decode_packed_gguf(rows, replace(shard, shards=())))
+        offset += size
+    return torch.cat(parts)
+
+
+def _fuse_shards(
+    parts: list[torch.Tensor], metadata: GGUFTensorMeta | None
+) -> torch.Tensor:
+    if metadata is None or not metadata.shards:
+        return torch.cat(parts)
+    if metadata.is_packed:
+        return torch.cat([part.reshape(-1) for part in parts])
+    return torch.cat(
+        [
+            decode_packed_gguf(part, shard) if shard.is_packed else part.bfloat16()
+            for part, shard in zip(parts, metadata.shards)
+        ]
+    )
 
 
 def build_gguf_runtime_layout(
@@ -390,9 +448,7 @@ def gguf_runtime_weights(
     if layout.convert is not None:
         weights = layout.convert(weights, layout.convert_context)
 
-    packed_types = {
-        m.param_name: m.weight_type for m in layout.tensor_meta.values() if m.is_packed
-    }
+    by_param = {m.param_name: m for m in layout.tensor_meta.values()}
     pending: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
     for name, tensor in weights:
         name = layout.tensor_meta[name].param_name
@@ -402,12 +458,12 @@ def gguf_runtime_weights(
             if len(pending[name]) < total:
                 continue
             parts = pending.pop(name)
-            tensor = torch.cat([parts[i] for i in range(total)])
+            tensor = _fuse_shards([parts[i] for i in range(total)], by_param.get(name))
+        metadata = by_param.get(name)
         prefix = name.removesuffix(".qweight")
-        if name in packed_types and prefix not in selected_prefixes:
-            gguf = _gguf_module()
-            value = gguf.dequantize(tensor.numpy(), packed_types[name])
-            name, tensor = f"{prefix}.weight", torch.from_numpy(value).bfloat16()
+        if metadata is not None and metadata.is_packed:
+            if prefix not in selected_prefixes:
+                name, tensor = f"{prefix}.weight", decode_packed_gguf(tensor, metadata)
         yield name, tensor
 
 
@@ -432,6 +488,7 @@ __all__ = [
     "GGUFTensorMeta",
     "RowConverter",
     "build_gguf_runtime_layout",
+    "decode_packed_gguf",
     "gguf_runtime_weights",
     "gguf_weights_iterator",
     "names_gguf_checkpoint",
