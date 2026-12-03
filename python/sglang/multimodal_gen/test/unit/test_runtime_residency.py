@@ -110,7 +110,9 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
 
     def test_requests_on_the_current_placement_replace_the_estimate(self):
         governor = _governor(20.0)
-        governor.record_round([AppliedResidencyChange("transformer", RESIDENT)])
+        governor.record_round(
+            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
+        )
 
         # changed and not yet measured: no basis to change it again
         self.assertIsNone(governor.expected_peak_bytes(UNITS))
@@ -123,7 +125,9 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
 
     def test_restore_needs_two_boundaries_with_room_to_spare(self):
         governor = _governor(20.0)
-        governor.record_round([AppliedResidencyChange("transformer", RESIDENT)])
+        governor.record_round(
+            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
+        )
         tight = dict(units=UNITS, budget_bytes=int(20.5 * GIB_BYTES), margin_bytes=0)
         roomy = dict(units=UNITS, budget_bytes=int(24 * GIB_BYTES), margin_bytes=0)
 
@@ -132,24 +136,51 @@ class TestRuntimeResidencyGovernor(unittest.TestCase):
         self.assertFalse(governor.should_restore(**tight))
         self.assertFalse(governor.should_restore(**roomy))
         self.assertTrue(governor.should_restore(**roomy))
-        rounds = governor.take_rounds()
-        self.assertEqual(len(rounds), 1)
+        governor.pop_round()
+        self.assertFalse(governor.demoted)
         self.assertFalse(governor.should_restore(**roomy))
 
     def test_oom_correction_charges_the_estimate_error(self):
         governor = _governor(20.0)
 
-        correction = governor.oom_correction_bytes(
+        correction = governor.record_oom(
             units=UNITS,
             observed_peak_bytes=int(21 * GIB_BYTES),
             failed_bytes=int(1 * GIB_BYTES),
         )
         self.assertEqual(correction, int(2 * GIB_BYTES))
         self.assertEqual(
-            governor.oom_correction_bytes(
+            _governor(20.0).record_oom(
                 units=UNITS, observed_peak_bytes=0, failed_bytes=0
             ),
             MIN_OOM_CORRECTION_BYTES,
+        )
+
+    def test_an_oom_withdraws_trust_in_the_calibrated_budget(self):
+        governor = _governor(20.0, budget_gib=22.0)
+        governor.record_oom(
+            units=UNITS,
+            observed_peak_bytes=int(21 * GIB_BYTES),
+            failed_bytes=int(1 * GIB_BYTES),
+        )
+
+        # the calibrated budget no longer vouches for this shape
+        self.assertGreater(
+            governor.shortfall_bytes(
+                units=UNITS, budget_bytes=int(22 * GIB_BYTES), margin_bytes=0
+            ),
+            0,
+        )
+        # and restoring needs room for what the OOM showed, not the estimate
+        self.assertFalse(
+            governor.calibrated_placement_fits(
+                units=UNITS, budget_bytes=int(22.5 * GIB_BYTES), margin_bytes=0
+            )
+        )
+        self.assertTrue(
+            governor.calibrated_placement_fits(
+                units=UNITS, budget_bytes=int(24 * GIB_BYTES), margin_bytes=0
+            )
         )
 
 
@@ -249,6 +280,8 @@ def _runtime_worker() -> GPUWorker:
     worker._runtime_residency = _governor(20.0)
     worker._runtime_residency_initialized = True
     worker._last_forward_oom = None
+    worker.defer_cache_release = False
+    worker.memory_occupation = None
     return worker
 
 
@@ -259,10 +292,11 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         seen = []
 
         def forward(req, **kwargs):
-            seen.append((req, kwargs["retry_on_oom"]))
+            seen.append((req, kwargs["retry_on_oom"], dict(req.extra)))
             req.extra["mutated_by_stage"] = True
+            req.latents = object()
             if len(seen) == 1:
-                worker._last_forward_oom = (GIB_BYTES, int(21 * GIB_BYTES))
+                worker._last_forward_oom = (GIB_BYTES, int(21 * GIB_BYTES), "tb")
                 return OutputBatch(error="out of memory")
             worker._last_forward_oom = None
             return OutputBatch(output="frames")
@@ -281,10 +315,11 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
             result = worker.execute_forward([req])
 
         self.assertEqual(result.output, "frames")
-        self.assertEqual([retry for _, retry in seen], [True, True])
-        retried = seen[1][0]
-        self.assertIsNot(retried, req)
-        # the retry starts from the pre-forward state, not the failed one
+        self.assertEqual([retry for _, retry, _ in seen], [True, True])
+        retried, _, extra_at_retry = seen[1]
+        # the scheduler's Req is reset in place to its pre-forward state
+        self.assertIs(retried, req)
+        self.assertEqual(extra_at_retry, {})
         self.assertEqual(retried.request_id, "r0")
         worker._demote_after_oom.assert_called_once()
         self.assertEqual(
@@ -296,7 +331,7 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         worker._adapt_runtime_residency = mock.Mock()
 
         def forward(req, **kwargs):
-            worker._last_forward_oom = (GIB_BYTES, int(21 * GIB_BYTES))
+            worker._last_forward_oom = (GIB_BYTES, int(21 * GIB_BYTES), "tb")
             return OutputBatch(error="out of memory")
 
         worker._execute_single_forward = mock.Mock(side_effect=forward)
@@ -387,6 +422,7 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
                 gpu_worker_module, "apply_residency_changes", return_value=applied
             ),
             mock.patch.object(torch.cuda, "empty_cache"),
+            mock.patch.object(torch.cuda, "synchronize") as synchronize,
         ):
             demoted = worker._demote_runtime_residency(
                 workload=DefaultWorkload(
@@ -403,7 +439,10 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         self.assertIsNone(planned.peak_allocation_limit_bytes)
         self.assertEqual(planned.phase_allocation_limit_bytes, {})
         self.assertEqual(planned.planning_headroom_correction_bytes, 3 * GIB_BYTES)
-        self.assertEqual(worker._runtime_residency.rounds, [applied])
+        synchronize.assert_called_once()
+        (round_,) = worker._runtime_residency.rounds
+        self.assertIs(round_.plan, plan)
+        self.assertEqual(round_.applied, applied)
         worker._invalidate_component_strategies.assert_called_once_with(
             ["text_encoder"]
         )
@@ -414,12 +453,15 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
         worker._invalidate_component_strategies = mock.Mock()
         first = [AppliedResidencyChange("text_encoder", COMPONENT_OFFLOAD)]
         second = [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)]
-        worker._runtime_residency.record_round(first)
-        worker._runtime_residency.record_round(second)
+        worker._runtime_residency.record_round(AutoResidencyPlan(), first)
+        worker._runtime_residency.record_round(AutoResidencyPlan(), second)
 
-        with mock.patch.object(
-            gpu_worker_module, "rollback_residency_changes"
-        ) as rollback:
+        with (
+            mock.patch.object(
+                gpu_worker_module, "rollback_residency_changes"
+            ) as rollback,
+            mock.patch.object(torch.cuda, "synchronize"),
+        ):
             worker._restore_runtime_residency(int(30 * GIB_BYTES))
 
         self.assertEqual(
@@ -427,15 +469,44 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
             [second, first],
         )
         self.assertFalse(worker._runtime_residency.demoted)
-        worker._invalidate_component_strategies.assert_called_once_with(
-            ["text_encoder", "transformer"]
+        self.assertEqual(
+            [
+                call.args[0]
+                for call in worker._invalidate_component_strategies.call_args_list
+            ],
+            [["transformer"], ["text_encoder"]],
         )
+
+    def test_a_failed_restore_returns_to_the_lowered_placement(self):
+        worker = _runtime_worker()
+        worker._auto_residency_modules = mock.Mock(return_value={})
+        worker._invalidate_component_strategies = mock.Mock()
+        plan = AutoResidencyPlan()
+        applied = [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)]
+        worker._runtime_residency.record_round(plan, applied)
+
+        with (
+            mock.patch.object(
+                gpu_worker_module,
+                "rollback_residency_changes",
+                side_effect=torch.OutOfMemoryError("CUDA out of memory"),
+            ),
+            mock.patch.object(gpu_worker_module, "apply_residency_changes") as apply,
+            mock.patch.object(torch.cuda, "synchronize"),
+        ):
+            worker._restore_runtime_residency(int(30 * GIB_BYTES))
+
+        self.assertIs(apply.call_args.kwargs["plan"], plan)
+        # the original snapshots stay, to restore the placement before it later
+        (round_,) = worker._runtime_residency.rounds
+        self.assertEqual(round_.applied, applied)
 
     def test_idle_cache_release_restores_when_the_calibrated_placement_fits(self):
         worker = _runtime_worker()
         worker._cache_release_due = 0.0
         worker._runtime_residency.record_round(
-            [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)]
+            AutoResidencyPlan(),
+            [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)],
         )
         worker._runtime_residency.record_request_peak(
             units=UNITS, peak_allocated_bytes=int(12 * GIB_BYTES)

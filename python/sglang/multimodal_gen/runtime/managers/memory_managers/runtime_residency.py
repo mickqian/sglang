@@ -18,9 +18,11 @@ the same, so a request produces the same bytes under every placement.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     AppliedResidencyChange,
+    AutoResidencyPlan,
     WarmupMemoryRecord,
     estimate_default_workload_peak_bytes,
 )
@@ -40,6 +42,9 @@ MIN_ALLOCATOR_MARGIN_BYTES = 256 * 1024**2
 # than the error it would hide.
 MAX_OOM_RETRIES = 2
 MIN_OOM_CORRECTION_BYTES = 256 * 1024**2
+# While lowered, an idle server re-checks the free VRAM this often, since a
+# co-tenant can release it long after the last request.
+RESTORE_POLL_S = 5.0
 
 _TRIED_TO_ALLOCATE = re.compile(
     r"tried to allocate\s+([0-9.]+)\s*(b|kib|mib|gib|tib)", re.IGNORECASE
@@ -55,6 +60,15 @@ def failed_allocation_bytes(error: BaseException | str) -> int:
     return int(float(match.group(1)) * _UNIT_BYTES[match.group(2).lower()])
 
 
+@dataclass
+class RuntimeRound:
+    """One applied lowering: its plan, to re-apply after a failed restore, and
+    the snapshots that restore the placement before it."""
+
+    plan: AutoResidencyPlan
+    applied: list[AppliedResidencyChange]
+
+
 class RuntimeResidencyGovernor:
     """Per-rank state for placement changes after startup calibration.
 
@@ -65,7 +79,8 @@ class RuntimeResidencyGovernor:
     Like the startup planner, the governor trusts the calibrated placement for
     the default workload at the budget it was calibrated with, even where the
     extrapolated peak exceeds that budget: warmup ran it, and video warmups
-    are shorter than the request they stand for.
+    are shorter than the request they stand for. An OOM withdraws that trust
+    for requests at least as large.
     """
 
     def __init__(self) -> None:
@@ -73,10 +88,15 @@ class RuntimeResidencyGovernor:
         self.constant_weight_bytes = 0
         self.calibrated_budget_bytes = 0
         self.trusted_units = 0
-        self.rounds: list[list[AppliedResidencyChange]] = []
-        self._measured_peaks: dict[int, int] = {}
-        self._restore_streak = 0
+        self.calibrated_residents: frozenset[str] = frozenset()
+        self.rounds: list[RuntimeRound] = []
         self.last_units: int | None = None
+        # peaks of requests served on the current placement
+        self._measured_peaks: dict[int, int] = {}
+        # evidence about the calibrated placement that survives runtime rounds
+        self._calibrated_peaks: dict[int, int] = {}
+        self._oom_needs: dict[int, int] = {}
+        self._restore_streak = 0
         # (units, budget) at which the last demotion found nothing to apply
         self._failed_demotion: tuple[int, int] | None = None
 
@@ -95,6 +115,7 @@ class RuntimeResidencyGovernor:
         constant_weight_bytes: int,
         budget_bytes: int,
         default_units: int | None,
+        residents: frozenset[str] = frozenset(),
     ) -> None:
         self.records = list(records)
         self.constant_weight_bytes = constant_weight_bytes
@@ -103,8 +124,11 @@ class RuntimeResidencyGovernor:
             [default_units or 0]
             + [record.workload_units() for record in records if record.succeeded]
         )
+        self.calibrated_residents = residents
         self.rounds = []
         self._measured_peaks = {}
+        self._calibrated_peaks = {}
+        self._oom_needs = {}
         self._restore_streak = 0
         self._failed_demotion = None
 
@@ -115,6 +139,19 @@ class RuntimeResidencyGovernor:
             constant_weight_bytes=self.constant_weight_bytes,
         )
 
+    def _shifted(self, peaks: dict[int, int], units: int) -> int | None:
+        """The nearest measured peak, shifted by the calibrated shape difference."""
+        if not peaks:
+            return None
+        reference_units = min(peaks, key=lambda measured: abs(measured - units))
+        if reference_units == units:
+            return peaks[units]
+        calibrated = self.calibrated_peak_bytes(units)
+        reference_calibrated = self.calibrated_peak_bytes(reference_units)
+        if calibrated is None or reference_calibrated is None:
+            return None
+        return max(0, peaks[reference_units] + calibrated - reference_calibrated)
+
     def expected_peak_bytes(self, units: int) -> int | None:
         """Allocated peak of a request of ``units`` under the current placement.
 
@@ -122,23 +159,38 @@ class RuntimeResidencyGovernor:
         calibrated estimate only contributes the activation difference between
         their shape and this one.
         """
-        calibrated = self.calibrated_peak_bytes(units)
         if self._measured_peaks:
-            reference_units = min(
-                self._measured_peaks, key=lambda measured: abs(measured - units)
-            )
-            measured = self._measured_peaks[reference_units]
-            if reference_units == units:
-                return measured
-            reference_calibrated = self.calibrated_peak_bytes(reference_units)
-            if calibrated is None or reference_calibrated is None:
-                return None
-            return max(0, measured + calibrated - reference_calibrated)
+            return self._shifted(self._measured_peaks, units)
         if self.rounds:
             # Not measured since the last change; the request that triggered
             # the change runs next and provides the measurement.
             return None
-        return calibrated
+        return self.calibrated_need_bytes(units)
+
+    def calibrated_need_bytes(self, units: int) -> int | None:
+        """The calibrated placement's peak for ``units`` on all evidence."""
+        needs = [
+            need
+            for need in (
+                self.calibrated_peak_bytes(units),
+                self._shifted(self._calibrated_peaks, units),
+                max(
+                    (
+                        need
+                        for oom_units, need in self._oom_needs.items()
+                        if oom_units <= units
+                    ),
+                    default=None,
+                ),
+            )
+            if need is not None
+        ]
+        return max(needs) if needs else None
+
+    def _trusted(self, units: int) -> bool:
+        return units <= self.trusted_units and not any(
+            oom_units <= units for oom_units in self._oom_needs
+        )
 
     def shortfall_bytes(
         self, *, units: int, budget_bytes: int, margin_bytes: int
@@ -148,40 +200,42 @@ class RuntimeResidencyGovernor:
         The margin is the allocator's own overhead, not the planner's reserve:
         a placement calibrated close to the budget still fits it.
         """
-        if not self.rounds and self._calibrated_budget_holds(units, budget_bytes):
+        if (
+            not self.rounds
+            and self._trusted(units)
+            and budget_bytes
+            >= self.calibrated_budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+        ):
             return 0
         expected = self.expected_peak_bytes(units)
         if expected is None:
             return 0
         return max(0, expected + margin_bytes - budget_bytes)
 
-    def _calibrated_budget_holds(self, units: int, budget_bytes: int) -> bool:
-        return units <= self.trusted_units and budget_bytes >= (
-            self.calibrated_budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
-        )
-
-    def oom_correction_bytes(
+    def record_oom(
         self, *, units: int, observed_peak_bytes: int, failed_bytes: int
     ) -> int:
-        """Planning correction after an OOM at ``units``.
+        """Record an OOM at ``units``; return the planning correction.
 
         The request needed at least what it held plus the allocation that
-        failed; charge the estimate's error on top of the planner's own peak.
+        failed. That is also a lower bound for the calibrated placement, which
+        holds at least as much, so restoring has to clear it too.
         """
         needed = observed_peak_bytes + failed_bytes
         expected = self.expected_peak_bytes(units) or self.calibrated_peak_bytes(units)
+        self._oom_needs[units] = max(needed, self._oom_needs.get(units, 0))
         error = needed - expected if expected is not None else failed_bytes
         return max(error, failed_bytes, MIN_OOM_CORRECTION_BYTES)
 
     def calibrated_placement_fits(
         self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> bool:
-        if units <= self.trusted_units and budget_bytes >= self.calibrated_budget_bytes:
+        if self._trusted(units) and budget_bytes >= self.calibrated_budget_bytes:
             return True
-        calibrated = self.calibrated_peak_bytes(units)
-        if calibrated is None:
+        need = self.calibrated_need_bytes(units)
+        if need is None:
             return False
-        return calibrated + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+        return need + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
 
     def should_restore(
         self, *, units: int, budget_bytes: int, margin_bytes: int
@@ -196,18 +250,21 @@ class RuntimeResidencyGovernor:
         self._restore_streak = self._restore_streak + 1 if fits else 0
         return self._restore_streak >= RESTORE_CONFIRMATIONS
 
-    def record_round(self, applied: list[AppliedResidencyChange]) -> None:
-        self.rounds.append(applied)
+    def _placement_changed(self) -> None:
         self._measured_peaks = {}
         self._restore_streak = 0
         self._failed_demotion = None
 
-    def take_rounds(self) -> list[list[AppliedResidencyChange]]:
-        rounds, self.rounds = self.rounds, []
-        self._measured_peaks = {}
-        self._restore_streak = 0
-        self._failed_demotion = None
-        return rounds
+    def record_round(
+        self, plan: AutoResidencyPlan, applied: list[AppliedResidencyChange]
+    ) -> None:
+        self.rounds.append(RuntimeRound(plan=plan, applied=applied))
+        self._placement_changed()
+
+    def pop_round(self) -> RuntimeRound:
+        """Drop the newest round once its rollback succeeded."""
+        self._placement_changed()
+        return self.rounds.pop()
 
     def record_failed_demotion(self, *, units: int, budget_bytes: int) -> None:
         self._failed_demotion = (units, budget_bytes)
@@ -230,3 +287,5 @@ class RuntimeResidencyGovernor:
         self._measured_peaks[units] = max(
             peak_allocated_bytes, self._measured_peaks.get(units, 0)
         )
+        if not self.rounds:
+            self._calibrated_peaks[units] = self._measured_peaks[units]
