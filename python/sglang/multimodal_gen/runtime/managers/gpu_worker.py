@@ -2531,9 +2531,26 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             report = self._build_auto_residency_report(
                 workload=workload, records=governor.records
             )
+            # The calibrated phases ran with the permanent residents already
+            # on the device, so their allocated peaks include them; do not
+            # carry those weights into phases that did not list them.
+            residents = {
+                candidate.component_name
+                for candidate in report.candidates
+                if candidate.current_placement and candidate.permanent_residency
+            }
             report = msgspec.structs.replace(
                 report,
                 enforce_measured_budget=True,
+                active_components_by_phase={
+                    phase: tuple(
+                        sorted(
+                            residents
+                            | set(report.active_components_by_phase.get(phase, ()))
+                        )
+                    )
+                    for phase in report.estimated_peak_bytes_by_phase
+                },
                 peak_allocation_limit_bytes=None,
                 phase_allocation_limit_bytes={},
                 planning_headroom_correction_bytes=(
