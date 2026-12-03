@@ -338,7 +338,8 @@ def _fused_tensor_meta(target: str, metas: list[GGUFTensorMeta]) -> GGUFTensorMe
             param_name=packed_name,
             shards=tuple(metas),
         )
-    # Packed and plain shards cannot share one packed parameter: decode all.
+    # Packed and plain shards cannot share one packed parameter: the fused
+    # layer is built unquantized and the shards are decoded on load.
     return replace(
         first,
         ggml_type=_GGML_BF16,
@@ -369,16 +370,9 @@ def decode_packed_gguf(tensor: torch.Tensor, metadata: GGUFTensorMeta) -> torch.
 def _fuse_shards(
     parts: list[torch.Tensor], metadata: GGUFTensorMeta | None
 ) -> torch.Tensor:
-    if metadata is None or not metadata.shards:
-        return torch.cat(parts)
-    if metadata.is_packed:
+    if metadata is not None and metadata.shards:
         return torch.cat([part.reshape(-1) for part in parts])
-    return torch.cat(
-        [
-            decode_packed_gguf(part, shard) if shard.is_packed else part.bfloat16()
-            for part, shard in zip(parts, metadata.shards)
-        ]
-    )
+    return torch.cat(parts)
 
 
 def build_gguf_runtime_layout(
@@ -434,10 +428,13 @@ def gguf_runtime_weights(
 ) -> WeightIterator:
     """Yield a GGUF file's tensors under runtime parameter names.
 
-    Shards in the plan are concatenated. A packed tensor whose layer was built
-    without the GGUF method (a plain ``nn.Linear``, or a layer the model keeps
-    unquantized) is decoded to BF16. ``selected_prefixes`` is read lazily, after
-    model construction has decided which layers use GGUF.
+    Shards in the plan are concatenated when their fused layer uses the GGUF
+    method; a model that built the shards as separate layers (Qwen-Image keeps
+    ``add_q/k/v_proj`` apart when quantized) gets them one by one, and the
+    generic loader maps them. A packed tensor whose layer was built without
+    the GGUF method (a plain ``nn.Linear``, or a layer the model keeps
+    unquantized) is decoded to BF16. ``selected_prefixes`` is read lazily,
+    after model construction has decided which layers use GGUF.
     """
     reader = _open_reader(layout.gguf_file)
     weights: WeightIterator = (
@@ -452,15 +449,16 @@ def gguf_runtime_weights(
     pending: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
     for name, tensor in weights:
         name = layout.tensor_meta[name].param_name
-        if name in layout.shard_plan:
-            name, index, total = layout.shard_plan[name]
+        target = layout.shard_plan.get(name)
+        if target is not None and target[0].rsplit(".", 1)[0] in selected_prefixes:
+            name, index, total = target
             pending[name][index] = tensor
             if len(pending[name]) < total:
                 continue
             parts = pending.pop(name)
             tensor = _fuse_shards([parts[i] for i in range(total)], by_param.get(name))
         metadata = by_param.get(name)
-        prefix = name.removesuffix(".qweight")
+        prefix = name.rsplit(".", 1)[0]
         if metadata is not None and metadata.is_packed:
             if prefix not in selected_prefixes:
                 name, tensor = f"{prefix}.weight", decode_packed_gguf(tensor, metadata)

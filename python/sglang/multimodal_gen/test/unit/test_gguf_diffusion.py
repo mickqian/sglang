@@ -1256,7 +1256,9 @@ class TestGGUFCommunityLayouts(unittest.TestCase):
                 output, _ = layer(x)
                 torch.testing.assert_close(output, x @ rows.T)
 
-    def test_packed_and_plain_shards_decode_together(self):
+    def test_shards_of_an_unquantized_fused_layer_load_one_by_one(self):
+        """Packed with plain shards: the layer runs unquantized; the generic
+        loader merges the decoded shards through the model's own mapping."""
         from sglang.multimodal_gen.runtime.loader.gguf_weights import (
             gguf_runtime_weights,
         )
@@ -1264,11 +1266,40 @@ class TestGGUFCommunityLayouts(unittest.TestCase):
         w1, w3, layout = self._mixed_ffn(_F32)
         fused = layout.tensor_meta["layers.0.feed_forward.w13.weight"]
         self.assertFalse(fused.is_packed)
-        ((name, weight),) = gguf_runtime_weights(layout, set())
-        self.assertEqual(name, "layers.0.feed_forward.w13.weight")
+        loaded = dict(gguf_runtime_weights(layout, set()))
         torch.testing.assert_close(
-            weight.float(),
-            torch.cat([_decoded(w1, self._Q8_0), w3]).bfloat16().float(),
+            loaded["layers.0.feed_forward.w1.weight"].float(),
+            _decoded(w1, self._Q8_0).bfloat16().float(),
+        )
+        torch.testing.assert_close(loaded["layers.0.feed_forward.w3.weight"], w3)
+
+    def test_shards_stay_apart_when_the_model_keeps_separate_layers(self):
+        """Qwen-Image builds add_q/k/v_proj separately once quantized."""
+        from sglang.multimodal_gen.configs.models.dits.qwenimage import (
+            QwenImageDitConfig,
+        )
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+            gguf_runtime_weights,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    f"transformer_blocks.0.attn.add_{p}_proj.weight",
+                    self.rand(32, 32),
+                    self._Q8_0,
+                )
+                for p in "qkv"
+            ]
+        )
+        layout = build_gguf_runtime_layout(
+            path, QwenImageDitConfig().arch_config.param_names_mapping
+        )
+        selected = {f"transformer_blocks.0.attn.add_{p}_proj" for p in "qkv"}
+        names = [name for name, _ in gguf_runtime_weights(layout, selected)]
+        self.assertEqual(
+            names, [f"transformer_blocks.0.attn.add_{p}_proj.qweight" for p in "qkv"]
         )
 
 
