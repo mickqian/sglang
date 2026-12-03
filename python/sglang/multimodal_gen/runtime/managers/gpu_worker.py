@@ -1298,6 +1298,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._cache_release_due = None
         with maybe_record_function("EMPTY_CACHE"):
             torch.get_device_module().empty_cache()
+        if self._runtime_residency.demoted:
+            self._restore_runtime_residency_if_free()
         return None
 
     def take_deferred_finalize(self) -> Callable[[], None] | None:
@@ -2436,12 +2438,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         governor = self._runtime_residency
         units = _probe_workload_units(req)
         budget_bytes = self._auto_residency_budget_bytes()
-        margin_bytes = max(
-            MIN_ALLOCATOR_MARGIN_BYTES,
-            estimate_allocator_headroom_bytes(
-                records=governor.records, target_units=units
-            ),
-        )
+        margin_bytes = self._runtime_residency_margin_bytes(units)
         if governor.should_restore(
             units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
         ):
@@ -2460,6 +2457,31 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     f"placement at {_shape_label(req)}"
                 ),
             )
+
+    def _runtime_residency_margin_bytes(self, units: int) -> int:
+        return max(
+            MIN_ALLOCATOR_MARGIN_BYTES,
+            estimate_allocator_headroom_bytes(
+                records=self._runtime_residency.records, target_units=units
+            ),
+        )
+
+    def _restore_runtime_residency_if_free(self) -> None:
+        """Restore while idle, so no request waits for the weights to move."""
+        governor = self._runtime_residency
+        units = (
+            governor.last_units
+            or resolve_default_workload(self.server_args).workload_units()
+        )
+        if units is None:
+            return
+        budget_bytes = self._auto_residency_budget_bytes()
+        if governor.calibrated_placement_fits(
+            units=units,
+            budget_bytes=budget_bytes,
+            margin_bytes=self._runtime_residency_margin_bytes(units),
+        ):
+            self._restore_runtime_residency(budget_bytes)
 
     def _demote_after_oom(
         self, *, workload: DefaultWorkload, units: int, shape: str

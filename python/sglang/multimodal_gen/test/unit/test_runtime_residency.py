@@ -308,6 +308,28 @@ class TestRuntimeResidencyWorker(unittest.TestCase):
             ["text_encoder", "transformer"]
         )
 
+    def test_idle_cache_release_restores_when_the_calibrated_placement_fits(self):
+        worker = _runtime_worker()
+        worker._cache_release_due = 0.0
+        worker._runtime_residency.record_round(
+            [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)]
+        )
+        worker._runtime_residency.record_request_peak(
+            units=UNITS, peak_allocated_bytes=int(12 * GIB_BYTES)
+        )
+        worker._restore_runtime_residency = mock.Mock()
+        worker._auto_residency_budget_bytes = mock.Mock(
+            side_effect=[int(18 * GIB_BYTES), int(24 * GIB_BYTES)]
+        )
+
+        with mock.patch.object(torch.cuda, "empty_cache"):
+            worker.release_cache_if_idle()
+            worker._restore_runtime_residency.assert_not_called()
+            worker._cache_release_due = 0.0
+            worker.release_cache_if_idle()
+
+        worker._restore_runtime_residency.assert_called_once_with(int(24 * GIB_BYTES))
+
     def test_request_snapshot_round_trips(self):
         req = _req(extra={"seed": 3})
         snapshot = GPUWorker._runtime_residency_snapshot(req)

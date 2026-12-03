@@ -69,6 +69,7 @@ class RuntimeResidencyGovernor:
         self.rounds: list[list[AppliedResidencyChange]] = []
         self._measured_peaks: dict[int, int] = {}
         self._restore_streak = 0
+        self.last_units: int | None = None
 
     @property
     def calibrated(self) -> bool:
@@ -145,16 +146,24 @@ class RuntimeResidencyGovernor:
         error = needed - expected if expected is not None else failed_bytes
         return max(error, failed_bytes, MIN_OOM_CORRECTION_BYTES)
 
-    def should_restore(
+    def calibrated_placement_fits(
         self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> bool:
-        if not self.rounds:
-            self._restore_streak = 0
-            return False
         calibrated = self.calibrated_peak_bytes(units)
         if calibrated is None:
             return False
-        fits = calibrated + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+        return calibrated + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+
+    def should_restore(
+        self, *, units: int, budget_bytes: int, margin_bytes: int
+    ) -> bool:
+        """Restore at a request boundary, for servers that are never idle."""
+        if not self.rounds:
+            self._restore_streak = 0
+            return False
+        fits = self.calibrated_placement_fits(
+            units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
+        )
         self._restore_streak = self._restore_streak + 1 if fits else 0
         return self._restore_streak >= RESTORE_CONFIRMATIONS
 
@@ -170,6 +179,7 @@ class RuntimeResidencyGovernor:
         return rounds
 
     def record_request_peak(self, *, units: int, peak_allocated_bytes: int) -> None:
+        self.last_units = units
         self._measured_peaks[units] = max(
             peak_allocated_bytes, self._measured_peaks.get(units, 0)
         )
