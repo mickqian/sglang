@@ -2700,7 +2700,7 @@ def _skip_plan(
     )
 
 
-def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
+def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
     reserve_fraction = (
         MEASURED_VRAM_RESERVE_FRACTION
         if target_workload_measured
@@ -2744,7 +2744,7 @@ def current_placement_reserve_shortfall_bytes(
     for report in reports:
         if report.estimated_peak_bytes is None:
             continue
-        reserve = vram_reserve_bytes(
+        reserve = _vram_reserve_bytes(
             report.budget_bytes,
             target_workload_measured=target_workload_measured,
         )
@@ -3128,7 +3128,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         report.target_workload_measured for report in reports
     )
     reserves_by_rank = {
-        report.rank: vram_reserve_bytes(
+        report.rank: _vram_reserve_bytes(
             report.budget_bytes,
             target_workload_measured=target_workload_measured,
         )

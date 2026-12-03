@@ -27,9 +27,14 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
 
 # Restoring moves weights back to the GPU; wait until the freed VRAM has been
 # seen at two request boundaries so a co-tenant that frees and re-claims
-# memory does not make every request pay a transition.
+# memory does not make every request pay a transition. The calibrated
+# placement must also fit with this much of the budget to spare, so restore
+# and demotion do not trigger on the same budget.
 RESTORE_CONFIRMATIONS = 2
 RESTORE_MARGIN_FRACTION = 0.05
+# Allocations outside the measured peak (allocator rounding, library
+# workspaces) still need room when the measured reserved/allocated gap is 0.
+MIN_ALLOCATOR_MARGIN_BYTES = 256 * 1024**2
 # Demote-and-retry attempts for one request. The second attempt sees the
 # first attempt's corrected estimate, so a third is rarely more informative
 # than the error it would hide.
@@ -115,12 +120,17 @@ class RuntimeResidencyGovernor:
         return calibrated
 
     def shortfall_bytes(
-        self, *, units: int, budget_bytes: int, reserve_bytes: int
+        self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> int:
+        """How far the current placement exceeds the budget for ``units``.
+
+        The margin is the allocator's own overhead, not the planner's reserve:
+        a placement calibrated close to the budget still fits it.
+        """
         expected = self.expected_peak_bytes(units)
         if expected is None:
             return 0
-        return max(0, expected + reserve_bytes - budget_bytes)
+        return max(0, expected + margin_bytes - budget_bytes)
 
     def oom_correction_bytes(
         self, *, units: int, observed_peak_bytes: int, failed_bytes: int
@@ -136,7 +146,7 @@ class RuntimeResidencyGovernor:
         return max(error, failed_bytes, MIN_OOM_CORRECTION_BYTES)
 
     def should_restore(
-        self, *, units: int, budget_bytes: int, reserve_bytes: int
+        self, *, units: int, budget_bytes: int, margin_bytes: int
     ) -> bool:
         if not self.rounds:
             self._restore_streak = 0
@@ -144,8 +154,8 @@ class RuntimeResidencyGovernor:
         calibrated = self.calibrated_peak_bytes(units)
         if calibrated is None:
             return False
-        needed = int((calibrated + reserve_bytes) * (1 + RESTORE_MARGIN_FRACTION))
-        self._restore_streak = self._restore_streak + 1 if budget_bytes >= needed else 0
+        fits = calibrated + margin_bytes <= budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
+        self._restore_streak = self._restore_streak + 1 if fits else 0
         return self._restore_streak >= RESTORE_CONFIRMATIONS
 
     def record_round(self, applied: list[AppliedResidencyChange]) -> None:
