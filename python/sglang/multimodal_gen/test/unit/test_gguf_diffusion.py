@@ -1173,6 +1173,32 @@ class TestGGUFCommunityLayouts(unittest.TestCase):
             _decoded(qkv, self._Q8_0)[64:].bfloat16().float(),
         )
 
+    def test_sequential_wrapped_linear_is_found_by_its_parent_prefix(self):
+        """Qwen-Image builds img_mod.1 with prefix img_mod."""
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+            gguf_runtime_weights,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    "blocks.0.img_mod.1.weight", self.rand(64, 32), self._Q8_0
+                ),
+                _matrix_entry("blocks.0.ffn.0.weight", self.rand(32, 32), self._Q8_0),
+                _matrix_entry("blocks.0.ffn.2.weight", self.rand(32, 32), self._Q8_0),
+            ]
+        )
+        layout = build_gguf_runtime_layout(path, {})
+        config = GGUFConfig("unused.gguf", layout.tensor_meta)
+        layer = ReplicatedLinear(
+            32, 64, bias=False, quant_config=config, prefix="blocks.0.img_mod"
+        )
+        self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+        self.assertNotIn("blocks.0.ffn.weight", layout.tensor_meta)
+        names = dict(gguf_runtime_weights(layout, config.selected))
+        self.assertIn("blocks.0.img_mod.1.qweight", names)
+
     def test_converter_may_not_change_packed_row_width(self):
         from sglang.multimodal_gen.runtime.loader.gguf_weights import (
             build_gguf_runtime_layout,

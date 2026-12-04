@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterator
@@ -24,6 +25,7 @@ _UNQUANTIZED_TYPES = {_GGML_F32, _GGML_F16, _GGML_BF16}
 # SRT has no batched MMQ kernel for I-matrix types and may dequantize them.
 _SUPER_BLOCK_DEQUANT_TYPES = {16, 17, 18, 19, 20, 21, 22, 23, 29}
 _GGML_SUPER_BLOCK = 256
+_SEQUENTIAL_CHILD_WEIGHT = re.compile(r"(.*)\.\d+\.weight")
 
 
 @dataclass(frozen=True)
@@ -311,6 +313,17 @@ def _map_tensor_meta_to_runtime(
                 index,
                 len(parts),
             )
+    # A linear wrapped in nn.Sequential(activation, Linear) keeps its weight at
+    # "<parent>.1" but is built with the parent's prefix (Qwen-Image img_mod),
+    # which is what quantization lookup asks for.
+    children = defaultdict(list)
+    for key in layout:
+        match = _SEQUENTIAL_CHILD_WEIGHT.fullmatch(key)
+        if match:
+            children[match.group(1)].append(key)
+    for parent, keys in children.items():
+        if len(keys) == 1 and f"{parent}.weight" not in layout:
+            layout[f"{parent}.weight"] = layout[keys[0]]
     return layout, shard_plan
 
 

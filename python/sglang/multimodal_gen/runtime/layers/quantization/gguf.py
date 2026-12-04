@@ -103,7 +103,8 @@ class GGUFConfig(QuantizationConfig):
                 raise ValueError(
                     f"GGUF tensor {prefix}.weight uses unsupported type {shard_type}"
                 )
-        self.selected.add(prefix)
+        # The parameters may live below the prefix (an nn.Sequential child).
+        self.selected.update({prefix, metadata.param_name.rsplit(".", 1)[0]})
         if isinstance(layer, VocabParallelEmbedding):
             return GGUFEmbeddingMethod(metadata, prefix)
         if metadata.shards:
