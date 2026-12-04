@@ -376,6 +376,36 @@ timestep, and output projections. See the
 [MiniMax-H3 cookbook](/cookbook/diffusion/MiniMax/MiniMax-H3#9-feature-contracts-and-advanced-recipes)
 for its distributed serving recipe.
 
+### NVFP4 Online Quantization
+
+`nvfp4` quantizes a BF16/FP16 DiT to NVFP4 W4A4 while it loads, for models
+without a published NVFP4 checkpoint. Each eligible linear stores E2M1 weights
+with one E4M3 scale per 16 inputs and one FP32 scale per layer; every call
+quantizes its activation the same way, taking the layer scale from that
+activation's absolute maximum, and runs the FlashInfer FP4 GEMM. It needs
+NVIDIA compute capability 10.0 or newer (B200, B300, GB200/GB300, RTX PRO 6000
+Blackwell, RTX 50 series, DGX Spark).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --quantization nvfp4 \
+  --prompt "A corgi running along a sunny beach" \
+  --save-output
+```
+
+NVFP4 is approximate and is only used when selected. These linears keep their
+checkpoint precision by default:
+
+| Kept in BF16 | Why |
+| --- | --- |
+| Every linear outside the repeated transformer blocks: patch/text/timestep embedders, guidance embedders, the final norm and projection | TODO |
+| AdaLN modulation projections inside the blocks (`img_mod`, `txt_mod`, `norm1.linear`, `adaLN_modulation`) | TODO |
+| Linears whose input width is not a multiple of 16 | The NVFP4 block size |
+
+`--quantization-ignored-layers` keeps additional layers in BF16; each pattern
+matches a module path, for example `blocks.0` or `attn2`.
+
 ### MXFP4 Online Quantization
 
 MXFP4 provides aggressive 4-bit compression with online quantization. **Note: Requires ROCm and MI350+ (gfx95x) GPU.**
