@@ -31,7 +31,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4LinearMethod,
     _get_fp4_quantize_op,
+    apply_nvfp4_gemm_prequantized,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.models.parameter import ModelWeightParameter
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import copy_or_rebind_param
@@ -185,6 +187,33 @@ def quantize_weight_nvfp4(
     return packed, block_scales, weight_scale_2
 
 
+def _online_gemm_backend() -> str:
+    """FlashInfer FP4 GEMM backend for online NVFP4 layers.
+
+    On B200 at DiT shapes, ``cutlass`` measured 1.3-2.3x faster than the
+    ``trtllm`` default that pre-quantized ModelOpt layers use; SM12x only has
+    ``auto``. An explicit SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND wins.
+    """
+    from sglang.multimodal_gen import envs
+
+    if envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND is not None:
+        return current_platform.get_modelopt_flashinfer_fp4_backend()
+    return "auto" if current_platform.is_sm120() else "cutlass"
+
+
+def _activation_scale(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Per-call FP32 tensor scale ``amax(|x|) / (6 * 448)``, one read of ``x``."""
+    from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
+        per_tensor_absmax_fp8,
+    )
+
+    scale = torch.zeros(1, dtype=torch.float32, device=x.device)
+    per_tensor_absmax_fp8(x, scale)  # amax / 448
+    if getattr(layer, "input_is_parallel", False) and getattr(layer, "tp_size", 1) > 1:
+        scale = layer.tp_group.all_reduce(scale, op=torch.distributed.ReduceOp.MAX)
+    return scale.div_(_FP4_MAX).clamp_(min=1e-12)
+
+
 class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
     """Hold BF16 weights through loading, then hand NVFP4 ones to the GEMM path."""
 
@@ -221,6 +250,7 @@ class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
         del weight
         copy_or_rebind_param(layer, "weight", packed)
         layer.weight_scale_2 = Parameter(weight_scale_2, requires_grad=False)
+        layer.fp4_gemm_backend = _online_gemm_backend()
         # The activation scale is computed per call; alpha and input_scale_inv
         # are placeholders the dynamic branch of apply() replaces.
         layer.input_scale = Parameter(
@@ -230,6 +260,28 @@ class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
         self._process_global_scales(layer)
         self._process_backend_weights(layer, block_scales)
         self.quant_config.note_quantized(bf16_bytes)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        output_shape = [*x.shape[:-1], layer.output_size_per_partition]
+        x = x.reshape(-1, x.shape[-1])
+        input_scale = _activation_scale(layer, x)
+        x_fp4, x_scale = _get_fp4_quantize_op()(
+            x, input_scale, is_global_scale_inversed=True
+        )
+        out = apply_nvfp4_gemm_prequantized(
+            layer,
+            x_fp4,
+            x_scale,
+            x.dtype,
+            bias,
+            alpha=input_scale * layer.weight_scale_2,
+        )
+        return out.view(*output_shape)
 
 
 __all__ = [
