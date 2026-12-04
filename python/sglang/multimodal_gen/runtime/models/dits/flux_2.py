@@ -674,7 +674,14 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             and capability is not None
             and capability.major >= 10
         )
-        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv
+        # BFL-named GGUF files (the community FLUX.2 releases) store each
+        # stream's q/k/v as one packed tensor, which only a fused layer can hold.
+        gguf_packed_qkv = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and f"{prefix}.to_qkv.weight" in quant_config.tensor_meta
+        )
+        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv or gguf_packed_qkv
         self.use_fused_added_qkv = self.use_fused_qkv
         self.use_fused_qkv_epilogue = fp8_merged_qkv
 
