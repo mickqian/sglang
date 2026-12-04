@@ -1646,9 +1646,20 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.AITER_QUANT,
     }
 
+    def _checkpoint_uses_bfl_layout(self) -> bool:
+        quant_config = getattr(self, "quant_config", None)
+        if isinstance(quant_config, ModelOptFp4Config):
+            return True
+        # Community GGUFs keep BFL names; the layout retains checkpoint aliases.
+        return (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
-        if isinstance(getattr(self, "quant_config", None), ModelOptFp4Config):
+        if self._checkpoint_uses_bfl_layout():
             # BFL/ComfyUI checkpoints store AdaLN modulation params as
             # [scale, shift], while diffusers expects [shift, scale].
             for param_name in self.scale_shift_swap_params:

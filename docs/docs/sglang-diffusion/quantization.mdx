@@ -960,6 +960,36 @@ Here `transformer` is H3's registered DiT component name. The
 `--quantization gguf` is not the selector: the quantization is read from the
 file itself, so passing the file is what enables the path.
 
+#### Community GGUF files
+
+Community GGUFs keep the tensor names of the checkpoint they were converted
+from: Diffusers names (Qwen-Image, LTX-2), the original repository names (Wan,
+HunyuanVideo), BFL names with fused `qkv` projections (FLUX.1, FLUX.2), or
+ComfyUI names (Z-Image). SGLang maps each file onto the native DiT before the
+model is built, so the same `--model-path` plus
+`--transformer-weights-path <file.gguf>` command serves all of them:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path city96/Wan2.1-T2V-14B-gguf/wan2.1-t2v-14b-Q4_K_M.gguf \
+  --prompt "A corgi running along a sunny beach" \
+  --height 480 --width 832 --num-frames 33 \
+  --save-output
+```
+
+Files that pick a GGML type per tensor (unsloth's dynamic `Q4_K_M`, for
+example, mixes Q2_K to Q8_0) load as-is: a fused layer whose shards use
+different types keeps every shard packed and dequantizes each with its own
+type. A fused BFL projection that the native model keeps as separate layers
+(FLUX.1 `qkv`, `linear1`) is split by rows, which preserves the packed blocks.
+Layers the native model builds without a quantized method (some embedders and
+final projections) are decoded to BF16 at load time.
+
+Two-expert Wan2.2 A14B takes one file per expert:
+`--component-weights-paths.transformer <HighNoise.gguf>` and
+`--component-weights-paths.transformer_2 <LowNoise.gguf>`.
+
 MiniMax-H3 GGUF checkpoints may use either the original timestep MLP or the
 pruned AdaLN curve architecture. Repositories often contain both FL2VA and
 Ref2VA files, so use the full Hub file reference instead of an ambiguous
