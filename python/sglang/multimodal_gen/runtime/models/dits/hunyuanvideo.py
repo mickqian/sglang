@@ -459,8 +459,12 @@ class MMSingleStreamBlock(nn.Module):
         supported_attention_backends: set[AttentionBackendEnum] | None = None,
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
+        linear_prefix: str | None = None,
     ):
         super().__init__()
+        # ``prefix`` numbers attention layers across double and single blocks;
+        # quantization looks linears up by their module path, ``linear_prefix``.
+        attn_prefix, prefix = prefix, linear_prefix or prefix
 
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
@@ -526,7 +530,7 @@ class MMSingleStreamBlock(nn.Module):
             head_size=head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,
-            prefix=f"{prefix}.attn",
+            prefix=f"{attn_prefix}.attn",
         )
         HUNYUAN_QKNORM.mark(self)
 
@@ -728,6 +732,7 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                     supported_attention_backends=self._supported_attention_backends,
                     prefix=f"{config.prefix}.single_blocks.{i + config.num_layers}",
                     quant_config=quant_config,
+                    linear_prefix=f"{config.prefix}.single_blocks.{i}",
                 )
                 for i in range(config.num_single_layers)
             ]
