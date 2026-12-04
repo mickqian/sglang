@@ -87,7 +87,7 @@ class GGUFConfig(QuantizationConfig):
         else:
             return None
 
-        metadata = self.tensor_meta.get(f"{prefix}.weight")
+        metadata = self.lookup(prefix)
         if metadata is None:
             raise ValueError(
                 f"Linear layer {prefix!r} has no weight in the GGUF checkpoint "
@@ -111,10 +111,21 @@ class GGUFConfig(QuantizationConfig):
             return GGUFMixedLinearMethod(metadata, prefix)
         return GGUFLinearMethod(metadata, prefix)
 
+    def lookup(self, prefix: str) -> GGUFTensorMeta | None:
+        """Metadata of the layer at ``prefix``.
+
+        Some DiTs start their layer prefixes with the config's model name
+        (HunyuanVideo's ``Hunyuan.``), which the parameter paths do not carry.
+        """
+        metadata = self.tensor_meta.get(f"{prefix}.weight")
+        if metadata is None and "." in prefix:
+            metadata = self.tensor_meta.get(f"{prefix.split('.', 1)[1]}.weight")
+        return metadata
+
     def supports_input_partition(
         self, prefix: str, input_size_per_partition: int
     ) -> bool:
-        metadata = self.tensor_meta.get(f"{prefix}.weight")
+        metadata = self.lookup(prefix)
         if metadata is None or not metadata.is_packed:
             return True
         if metadata.shards:

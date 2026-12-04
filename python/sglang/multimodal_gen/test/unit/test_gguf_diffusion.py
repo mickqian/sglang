@@ -1199,6 +1199,32 @@ class TestGGUFCommunityLayouts(unittest.TestCase):
         names = dict(gguf_runtime_weights(layout, config.selected))
         self.assertIn("blocks.0.img_mod.1.qweight", names)
 
+    def test_model_name_prefix_is_ignored_in_lookup(self):
+        """HunyuanVideo builds its layers under "Hunyuan."."""
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            build_gguf_runtime_layout,
+        )
+
+        path = self._file(
+            [
+                _matrix_entry(
+                    "double_blocks.0.img_attn_qkv.weight", self.rand(96, 32), self._Q8_0
+                )
+            ]
+        )
+        config = GGUFConfig(
+            "unused.gguf", build_gguf_runtime_layout(path, {}).tensor_meta
+        )
+        layer = ReplicatedLinear(
+            32,
+            96,
+            bias=False,
+            quant_config=config,
+            prefix="Hunyuan.double_blocks.0.img_attn_qkv",
+        )
+        self.assertIsInstance(layer.quant_method, GGUFLinearMethod)
+        self.assertIn("double_blocks.0.img_attn_qkv", config.selected)
+
     def test_converter_may_not_change_packed_row_width(self):
         from sglang.multimodal_gen.runtime.loader.gguf_weights import (
             build_gguf_runtime_layout,
