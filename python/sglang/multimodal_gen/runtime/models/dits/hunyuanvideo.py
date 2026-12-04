@@ -632,6 +632,13 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__(config=config, hf_config=hf_config)
+        # Original-name checkpoints (community GGUFs) order the final modulation
+        # [shift, scale]; the Diffusers layout this model follows is [scale, shift].
+        self._swap_final_modulation = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
 
         self.patch_size = [config.patch_size_t, config.patch_size, config.patch_size]
         self.in_channels = config.in_channels
@@ -749,6 +756,19 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         self.__post_init__()
 
         self.layer_names = ["double_blocks", "single_blocks"]
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        if not self._swap_final_modulation:
+            return
+        linear = self.final_layer.adaLN_modulation.linear
+        for name in ("weight", "qweight", "bias"):
+            param = getattr(linear, name, None)
+            if param is None:
+                continue
+            half = param.shape[0] // 2
+            with torch.no_grad():
+                param.copy_(torch.cat([param[half:], param[:half]]))
 
     # TODO: change the input the FORWARD_BATCH Dict
     # TODO: change output to a dict
