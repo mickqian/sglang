@@ -82,11 +82,14 @@ def rotary_rows(phases: RotaryPhases, start: int, count: int) -> RotaryPhases:
     return RotaryPhases(phases.cos[start:end], phases.sin[start:end], phases.widths)
 
 
-def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
+def concat_kv(
+    blocks: list[tuple[KV, RotaryPhases | None]], add: Tensor | None = None
+) -> KV:
     """Concatenate KV blocks along tokens, rotating the keys that carry phases.
 
     Rotated keys are written straight into the result, which matches rotating
     them first and concatenating after, without the intermediate copies.
+    ``add`` ([D]) is added to every rotated key after its rotation rounds.
     """
     first = blocks[0][0].key
     total = sum(kv.key.shape[0] for kv, _ in blocks)
@@ -101,7 +104,7 @@ def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
             if run:
                 torch.cat(run, out=key[run_start:start])
                 run = []
-            apply_rotary(kv.key, phases, out=key[start : start + count])
+            apply_rotary(kv.key, phases, out=key[start : start + count], add=add)
             run_start = start + count
         start += count
     if run:
@@ -358,9 +361,7 @@ class DenseAttention(nn.Module):
                     prefix_values.append(conditions.reference.value)
                 if history:
                     hk, hv = (torch.cat(parts) for parts in zip(*history))
-                    hk = apply_rotary(hk, history_rope)
-                    if identity is not None:
-                        hk = hk + identity
+                    hk = apply_rotary(hk, history_rope, add=identity)
                     prefix_keys.append(hk)
                     prefix_values.append(hv)
                 n_prefix = sum(t.shape[0] for t in prefix_keys)
@@ -424,30 +425,22 @@ class DenseAttention(nn.Module):
 
         q, k, v = split_qkv(qkv, self.q_layernorm, self.k_layernorm)
         current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
-        if identity is not None:
-            q, k = q + identity, k + identity
+        q = apply_rotary(q, video_rope, add=identity)
         if step_kv is None:
             prefix_kv = conditions.reference
             if history:
                 blocks = [(prefix_kv, None)] if prefix_kv is not None else []
-                start = prefix_kv.key.shape[0] if prefix_kv is not None else 0
                 blocks.extend(rotated_history(history, history_rope))
-                prefix_kv = concat_kv(blocks)
-                if identity is not None:
-                    prefix_kv.key[start:].add_(identity)
+                prefix_kv = concat_kv(blocks, add=identity)
             suffix_kv = KV(
                 torch.cat((conditions.audio.key, conditions.caption.key)),
                 torch.cat((conditions.audio.value, conditions.caption.value)),
             )
             step_kv = (prefix_kv, suffix_kv)
         prefix_kv, suffix_kv = step_kv
-        if prefix_kv is not None:
-            all_k = torch.cat((prefix_kv.key, k, suffix_kv.key))
-            all_v = torch.cat((prefix_kv.value, v, suffix_kv.value))
-        else:
-            all_k = torch.cat((k, suffix_kv.key))
-            all_v = torch.cat((v, suffix_kv.value))
+        blocks = [(prefix_kv, None)] if prefix_kv is not None else []
+        blocks.extend(((current, video_rope), (suffix_kv, None)))
+        all_k, all_v = concat_kv(blocks, add=identity)
         out = self.attn(q[None], all_k[None], all_v[None])[0]
         return (
             self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)),

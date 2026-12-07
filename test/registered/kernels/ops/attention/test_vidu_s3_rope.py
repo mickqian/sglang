@@ -49,6 +49,22 @@ class TestViduS3Rotary(CustomTestCase):
                 )
                 torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    def test_add_matches_rotate_then_add(self):
+        generator = torch.Generator(device="cuda").manual_seed(7)
+        widths = (40, 44, 44)
+        x = torch.randn(300, 4, 128, device="cuda", generator=generator).bfloat16()
+        angles = torch.randn(300, 64, device="cuda", generator=generator)
+        phases = RotaryPhases(angles.cos(), angles.sin(), widths)
+        for dtype in (torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                add = torch.randn(128, device="cuda", generator=generator, dtype=dtype)
+                expected = apply_rotary(x, phases, output_dtype=dtype) + add
+                actual = apply_rotary(x, phases, output_dtype=dtype, add=add)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                out = torch.empty(500, 4, 128, device="cuda", dtype=dtype)
+                apply_rotary(x, phases, output_dtype=dtype, out=out[100:400], add=add)
+                torch.testing.assert_close(out[100:400], expected, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

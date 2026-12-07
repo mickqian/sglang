@@ -111,6 +111,8 @@ def rotate(
     BROADCAST: tl.constexpr,
     FUSED: tl.constexpr,
     LOW_PRECISION: tl.constexpr,
+    ADD,
+    HAS_ADD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -184,7 +186,19 @@ def rotate(
         value = tl.fma(own, cosine, signed_other * sine)
     else:
         value = own * cosine + signed_other * sine
-    tl.store(OUTPUT + offsets, tl.where(rotating, value, own), valid)
+    value = tl.where(rotating, value, own)
+    if HAS_ADD:
+        # rotate(x) + add: round the rotation to the output dtype, then add.
+        rounded = value.to(OUTPUT.dtype.element_ty)
+        bias = tl.load(ADD + channel)
+        if (
+            OUTPUT.dtype.element_ty == tl.float16
+            or OUTPUT.dtype.element_ty == tl.bfloat16
+        ):
+            rounded = rounded.to(tl.float32)
+            bias = bias.to(tl.float32)
+        value = rounded + bias
+    tl.store(OUTPUT + offsets, value, valid)
 
 
 def video_rotary(
@@ -273,12 +287,14 @@ def apply_rotary(
     low_precision: bool = False,
     output_dtype: torch.dtype | None = None,
     out: Tensor | None = None,
+    add: Tensor | None = None,
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
 
     Segment rotations set low_precision=True: both products and their sum round
     to the input dtype. Fused spatial rotations use FP32 fma instead. ``out``
-    must be a contiguous tensor shaped like ``x``.
+    must be a contiguous tensor shaped like ``x``. ``add`` is a [D] vector of
+    the output dtype; the result then equals ``apply_rotary(x) + add``.
     """
     if not x.is_cuda or x.ndim not in (3, 4):
         raise ValueError("RoPE requires a CUDA tensor shaped [T,H,D] or [B,H,T,D]")
@@ -297,6 +313,13 @@ def apply_rotary(
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
     dtype = output_dtype or x.dtype
+    if add is not None and (
+        add.shape != (x.shape[-1],)
+        or add.dtype != dtype
+        or add.device != x.device
+        or not add.is_contiguous()
+    ):
+        raise ValueError("RoPE add must be a contiguous [D] vector of the output dtype")
     if out is None:
         output = torch.empty(x.shape, device=x.device, dtype=dtype)
     elif (
@@ -327,6 +350,8 @@ def apply_rotary(
                 cosine.shape[0] == 1,
                 fused,
                 low_precision,
+                add,
+                add is not None,
                 256,
                 num_warps=4,
                 enable_fp_fusion=False,
