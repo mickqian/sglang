@@ -73,11 +73,14 @@ def rotary_rows(phases: RotaryPhases, start: int, count: int) -> RotaryPhases:
     return RotaryPhases(phases.cos[start:end], phases.sin[start:end], phases.widths)
 
 
-def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
+def concat_kv(
+    blocks: list[tuple[KV, RotaryPhases | None]], add: Tensor | None = None
+) -> KV:
     """Concatenate KV blocks along tokens, rotating the keys that carry phases.
 
     Rotated keys are written straight into the result, which matches rotating
     them first and concatenating after, without the intermediate copies.
+    ``add`` ([D]) is added to every rotated key after its rotation rounds.
     """
     first = blocks[0][0].key
     total = sum(kv.key.shape[0] for kv, _ in blocks)
@@ -92,7 +95,7 @@ def concat_kv(blocks: list[tuple[KV, RotaryPhases | None]]) -> KV:
             if run:
                 torch.cat(run, out=key[run_start:start])
                 run = []
-            apply_rotary(kv.key, phases, out=key[start : start + count])
+            apply_rotary(kv.key, phases, out=key[start : start + count], add=add)
             run_start = start + count
         start += count
     if run:
@@ -308,22 +311,21 @@ class DenseAttention(nn.Module):
             self.k_layernorm,
         )
         current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
-        if identity is not None:
-            q, k = q + identity, k + identity
+        # q and the rotated keys get identity added inside the rotation kernel.
+        q = apply_rotary(q, video_rope, add=identity)
         blocks = []
         if conditions.reference is not None:
             blocks.append((conditions.reference, None))
-        history_start = sum(kv.key.shape[0] for kv, _ in blocks)
         blocks.extend(rotated_history(history, history_rope) if history else ())
-        history_end = sum(kv.key.shape[0] for kv, _ in blocks)
         blocks.extend(
-            ((KV(k, v), None), (conditions.audio, None), (conditions.caption, None))
+            (
+                (KV(k, v), video_rope),
+                (conditions.audio, None),
+                (conditions.caption, None),
+            )
         )
-        key, value = concat_kv(blocks)
-        if identity is not None and history:
-            key[history_start:history_end] += identity
+        key, value = concat_kv(blocks, add=identity)
         out = self.attn(q[None], key[None], value[None])[0]
         return self.x_proj(
             heads_to_sequence(out, counts, self.cp_group).flatten(1)
