@@ -240,6 +240,28 @@ def png_bytes():
 @pytest.mark.parametrize(
     "http_client", [(Cosmos3Config, Cosmos3SamplingParams)], indirect=True
 )
+@pytest.mark.parametrize(
+    "field,detail",
+    [
+        ("audio_reference", "does not accept an audio upload"),
+        ("reference_image_files", "does not accept ordered reference images"),
+    ],
+)
+def test_video_rejects_unsupported_media_upload(http_client, field, detail):
+    client, admitted, _ = http_client
+    response = client.post(
+        "/v1/videos",
+        data={"prompt": "hello"},
+        files={field: ("upload.bin", b"test", "application/octet-stream")},
+    )
+    assert response.status_code == 400
+    assert detail in response.json()["detail"]
+    assert not admitted
+
+
+@pytest.mark.parametrize(
+    "http_client", [(Cosmos3Config, Cosmos3SamplingParams)], indirect=True
+)
 @pytest.mark.parametrize("task", [None, "t2i"])
 def test_cosmos3_image_endpoint_selects_image_task(http_client, task):
     client, admitted, config = http_client
@@ -343,6 +365,7 @@ def test_video_transports_keep_selected_task(http_client, multipart):
     else:
         response = client.post("/v1/videos", json=payload)
     assert response.status_code == 200, response.text
+    assert response.json()["seconds"] == "4"
     assert admitted[-1].task_type == Task.F2V
     assert admitted[-1].data_type == DataType.VIDEO
     assert config.task_type == Task.T2V

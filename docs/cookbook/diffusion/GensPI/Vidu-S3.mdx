@@ -1,0 +1,219 @@
+---
+title: Vidu S3
+description: Serve Vidu S3 for reference-guided video editing and speech-driven avatar generation.
+tag: NEW
+modalities: [video, audio]
+---
+
+import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/GensPI/vidu-s3.jsx';
+
+<DiffusionModelTags tags={["video + audio", "speech-driven avatars", "reference-guided editing", "24 fps"]} />
+
+## 1. Quick start
+
+On Linux with NVIDIA CUDA, install the diffusion dependencies from the root of the SGLang checkout that contains this page. For a PR preview, use the PR head. See the [installation guide](/docs/sglang-diffusion/installation) for environment setup.
+
+```bash
+uv pip install -e "python[diffusion]" --prerelease=allow
+```
+
+Sign in to Hugging Face with access to [Vidu S3](https://huggingface.co/GensPI/Vidu-S3) and [T5Gemma](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it), or set `MODEL_PATH` to a complete local snapshot. Choose **Editing** to edit a video or **Avatar** to animate a portrait from speech. Select your GPU and run **Serve**. In a second shell, prepare the sample inputs below and run **Request**. If your files are on the client machine, select **Request → Input files → Upload files**.
+
+<Deployment config={config} />
+
+<Accordion title="1. Prepare sample inputs">
+
+```bash
+export ASSETS="$PWD/vidu-example"
+mkdir -p "$ASSETS"
+ffmpeg -v error -f lavfi -i 'testsrc2=size=128x192:rate=24:duration=2' \
+  -f lavfi -i 'aevalsrc=0.2*sin(2*PI*(220*t+110*t*t))|0.2*sin(2*PI*(660*t-80*t*t)):s=48000:d=2' \
+  -map 0:v "$ASSETS/editing_example_source.mp4" \
+  -map 0:v -frames:v 1 "$ASSETS/editing_example_ref_img.png" \
+  -map 0:v -vf scale=90:160 -frames:v 1 "$ASSETS/avatar_example_image.png" \
+  -map 1:a "$ASSETS/avatar_example_audio.wav"
+ffmpeg -v error -i "$ASSETS/editing_example_ref_img.png" -vf hflip -frames:v 1 "$ASSETS/editing_example_background.png"
+echo 'Change the colors of the moving shapes.' > "$ASSETS/editing_example_prompt.txt"
+echo '[[0, 2, "The subject speaks and moves."]]' > "$ASSETS/avatar_example_prompt.json"
+```
+
+</Accordion>
+
+<Accordion title="2. Save the MP4">
+
+Copy the `id` from the request response and paste it at the prompt. If the server uses a different address, set `SGLANG_BASE_URL` to its origin. The script saves the MP4 in the current directory.
+
+```bash
+(
+  set -eu
+  read -r -p 'Video job id: ' video_id
+  origin="${SGLANG_BASE_URL:-http://127.0.0.1:30000}"
+  base="${origin%/}/v1/videos/$video_id"
+  while true; do
+    job=$(curl -fsS "$base")
+    case "$(jq -er '.status' <<< "$job")" in
+      completed) break ;;
+      queued|in_progress) sleep 1 ;;
+      *) jq '{status, error}' <<< "$job" >&2; exit 1 ;;
+    esac
+  done
+  curl -fS "$base/content" -o "$video_id.mp4"
+)
+```
+
+</Accordion>
+
+## 2. Model capabilities
+
+**Editing** transforms a source clip with a written instruction and up to two ordered reference images. Use the references to specify which subject or background to change.
+
+**Avatar** animates a portrait from speech and a caption. Avatar accepts timed captions and includes the soundtrack in the exported MP4. Both modes produce video at 24 fps.
+
+| Task | Variants | Two-second example |
+| --- | --- | --- |
+| Edit a video | `editing-mini`, `editing-pro` | 48 frames, with optional subject and background references |
+| Animate a portrait | `avatar-mini`, `avatar-pro` | 49 frames including the initial portrait, with stereo audio |
+
+Mini uses an INT8 backbone. Pro uses a larger W4A8 mixture of experts. Each variant loads the matching task refiner. On a 32 GB RTX 5090, choose Mini with the picker's DiT CPU offload recipe. On one B300, both Mini and Pro can run. See the [model card and checkpoint terms](https://huggingface.co/GensPI/Vidu-S3).
+
+## 3. Generate offline
+
+These commands use the sample inputs above and write the video directly. They target one B200 or B300. For Mini on one RTX 5090, add `--dit-cpu-offload true`.
+
+<Tabs>
+  <Tab title="Editing">
+```bash Editing Mini on one B200 or B300
+sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
+  --model-variant editing-mini --attention-backend torch_sdpa \
+  --video-path "$ASSETS/editing_example_source.mp4" \
+  --image-path "$ASSETS/editing_example_ref_img.png" \
+  --prompt "$(cat "$ASSETS/editing_example_prompt.txt")" \
+  --num-frames 48 --seed 42 --output-file-path editing.mp4
+```
+
+To edit with just a prompt and source video, omit the `--image-path` line. For JSON requests to `/v1/videos`, omit `reference_images` or pass an empty array. For multipart requests, upload the source as `video_reference` and omit `reference_image_files`.
+  </Tab>
+  <Tab title="Avatar">
+```bash Avatar Mini on one B200 or B300
+sglang generate --model-path "${MODEL_PATH:-GensPI/Vidu-S3}" \
+  --revision 21b5036cd7c5d8834fab0d92f737c15ac1de0ccd \
+  --model-variant avatar-mini --attention-backend torch_sdpa \
+  --image-path "$ASSETS/avatar_example_image.png" \
+  --audio-path "$ASSETS/avatar_example_audio.wav" \
+  --prompt "$(cat "$ASSETS/avatar_example_prompt.json")" \
+  --num-frames 49 --seed 42 --output-file-path avatar.mp4
+```
+  </Tab>
+</Tabs>
+
+For a 30-second Avatar clip, supply 30 seconds of audio and request 721 frames. For two ordered Editing references over HTTP, pass both paths in `reference_images` in the same order you refer to them in the prompt. JSON paths must be readable by the server. For direct remote access, set **Bind host** in Serve and **Server host** in Request under **Variables** to the reachable private address. With an SSH tunnel, keep the loopback addresses and set **Server port** in Request to the local forwarded port. [Video API](/docs/sglang-diffusion/api/openai_api)
+
+<Accordion title="Match the author’s Editing preprocessing">
+
+The default uses the first native release’s RGB-byte resize. To use the reference frame sampling and float bilinear resize, create the config below and add `--pipeline-config-path vidu-reference.json` to the Serve or Generate command.
+
+```bash
+echo '{"reference_preprocessing": true}' > vidu-reference.json
+```
+
+</Accordion>
+
+## 4. Stream Avatar
+
+Select an Avatar variant and **Server → MP4 saving → Background**, then start the server with the generated command. This is the recipe for running video jobs alongside a live session. For a remote server or an SSH tunnel, set `SGLANG_WS_URL` to its full WebSocket endpoint. The client sends 24 kHz mono PCM and receives batches of RGB24 frames. The first half-second returns 13 frames including the initial portrait. Each subsequent half-second returns 12. Play the original audio on the client. To reproduce a stream across machines, use identical resampled PCM bytes.
+
+<Accordion title="Run the Python streaming client">
+
+```python Stream Avatar Mini
+import asyncio
+import os
+import subprocess
+from pathlib import Path
+
+import msgspec
+import websockets
+
+
+async def stream(assets):
+    pcm = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(assets / "avatar_example_audio.wav"),
+        "-t", "0.75", "-ac", "1", "-ar", "24000", "-f", "s16le", "-",
+    ])
+    pack = msgspec.msgpack.encode
+    url = os.environ.get("SGLANG_WS_URL", "ws://127.0.0.1:30000/v1/realtime_video/generate")
+    async with websockets.connect(url, max_size=1 << 29) as ws:
+        await ws.send(pack({
+            "type": "init", "prompt": "The subject speaks.",
+            "first_frame": (assets / "avatar_example_image.png").read_bytes(),
+            "seed": 42, "realtime_output_format": "raw",
+        }))
+        for i in range(0, len(pcm), 24000):
+            await ws.send(pack({"type": "event", "kind": "audio",
+                                "payload": {"pcm": pcm[i:i + 24000]}}))
+        await ws.send(pack({"type": "event", "kind": "end"}))
+        expected_frames = 1 + 12 * ((len(pcm) + 23999) // 24000)
+        frames = 0
+        with open("avatar.rgb", "wb") as output:
+            async for message in ws:
+                info = msgspec.msgpack.decode(message)
+                if info["type"] == "error":
+                    raise RuntimeError(info)
+                if info["type"] not in ("frame_batch", "frame_batch_header"):
+                    continue
+                data = await ws.recv() if info["type"] == "frame_batch_header" else info["payload"]
+                width, height, count = info["width"], info["height"], info["num_frames"]
+                if len(data) != width * height * count * 3:
+                    raise ValueError("Incomplete RGB24 frame batch")
+                output.write(data)
+                frames += count
+                if frames == expected_frames:
+                    print(f"{frames} RGB24 frames, {width}x{height}, 24 fps, saved to avatar.rgb")
+                    return
+        raise RuntimeError(f"Stream ended after {frames} of {expected_frames} frames")
+
+
+asyncio.run(stream(Path(os.environ["ASSETS"])))
+```
+
+</Accordion>
+
+## 5. ComfyUI
+
+Install the [ComfyUI custom nodes](/docs/sglang-diffusion/comfyui) from the same SGLang checkout as the server. Start the server with the variant you want to run. Download a workflow below and open the JSON file in ComfyUI, then set **SGLDiffusion Server Model → base_url** to the server address reachable from ComfyUI (for example, `http://127.0.0.1:30000/v1`). Copy the example files from section 1 into `ComfyUI/input/`, or select your own files in the load nodes.
+
+| Workflow | Inputs | Example output |
+| --- | --- | --- |
+| [Avatar workflow (.json)](https://raw.githubusercontent.com/sgl-project/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_avatar.json) | **Load Image** for the portrait and **Load Audio** for the driving soundtrack | 768×1376, 49 frames at 24 fps, with audio |
+| [Editing workflow (.json)](https://raw.githubusercontent.com/sgl-project/sglang/2707621f914fa655bf452301dab70be1a452917e/python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/workflows/vidu_s3_editing.json) | **Load Video** for the source and two **Load Image** nodes for the ordered references | 832×1248, 48 frames at 24 fps |
+
+Click **Run**. The video appears under `ComfyUI/output/video/`. ComfyUI sends the media to SGLang, so the two processes can use separate filesystems. The Avatar example uses two seconds of audio, three steps and CFG 1. Editing uses two steps and CFG 1. Select a frame count covered by the source clip at 24 fps. Connect the subject to `image` and the background to `reference_image_2`. Disconnect the second image for single-reference Editing, or both images to use the source video alone. A direct HTTP client can post both images, in order, as repeated `reference_image_files` multipart parts alongside `video_reference`.
+
+## 6. Performance and reproducibility
+
+The table gives median warm HTTP times for the Mini checkpoints with the CPU text encoder, PyTorch SDPA and the default `exact` quality. Each cell covers six requests across two fresh servers. Startup and the first request are excluded.
+
+| GPU (1 card) | Output | Same seed | New seed on each request |
+| --- | --- | ---: | ---: |
+| B300 | Editing Mini · 832×1248 · 48 frames | 4.68 s | 5.08 s |
+| B300 | Avatar Mini · 768×1376 · 49 frames with audio | 4.44 s | 4.64 s |
+| RTX PRO 6000 Blackwell Server Edition | Editing Mini · 832×1248 · 48 frames | 5.68 s | 6.87 s |
+| RTX PRO 6000 Blackwell Server Edition | Avatar Mini · 768×1376 · 49 frames with audio | 5.41 s | 5.65 s |
+
+On two RTX PRO 6000 cards, select **Editing Mini** or **Avatar Mini** and set **GPUs / node** to **2** for Ulysses sequence parallelism. Across 20 two-card requests, all ten candidate MP4s matched their same-topology controls, including six-second outputs for both variants.
+
+On one RTX PRO 6000, select **Editing Pro** to enable DiT CPU offload. With Triton 3.8, the packed W4A8 kernels reduced warm round-trip time for 48 frames from 39.96 to 13.55 s at a repeated seed (four requests across two servers per build), and from 40.13 to 14.71 s when changing the seed (two requests per build). All 16 timed MP4s matched their same-seed pre-optimization controls.
+
+Keep quality, GPU topology, attention backend and encoder placement fixed when reproducing an output. The default `exact` recipe reproduced the first native MP4s on these examples. Switching to `lossless` changed the decoded pixels for both examples. Keep both the text and Avatar audio encoders in their default placement to reproduce the first native output. Moving the audio encoders to the GPU changed all 49 video frames on one two-second Avatar example while preserving the decoded audio.
+
+On a 32 GB RTX 5090 with memory pressure, `PYTORCH_ALLOC_CONF=expandable_segments:True` reduced peak device use for a six-second Avatar Mini job from 31,144 to 28,508 MiB. For a 30-second Avatar Mini job it increased latency from 136.0 to 162.8 s. Keep the default allocator when latency matters more.
+
+### Optional SageAttention2 refiner on RTX PRO 6000
+
+Select **Request → Inference quality → High** to generate the JSON or multipart command. With [SageAttention 2.2.0](https://github.com/thu-ml/SageAttention/tree/v2.2.0) built for SM120, the request enables INT8 Q/K and FP8 P/V attention in the refiner. The backbone keeps its configured attention backend. The default `exact` and explicit `lossless` tiers keep their existing attention paths. Without the optional FP8 CUDA extension, the refiner uses its configured attention backend.
+
+On one RTX PRO 6000, the median of three warm two-second requests at the same seed with `high` before and after enabling the extension was 6.48 → 6.17 s for Editing Mini and 5.36 → 4.94 s for Avatar Mini. On one six-second clip per model, full-clip RGB PSNR against `exact` was 36.32 dB for Editing and 26.62 dB for Avatar. The lowest per-frame values were 34.19 and 21.11 dB, respectively. Decoded Avatar audio was identical. Choose `exact` when matching the first native output matters.
+
+See the [CLI reference](/docs/sglang-diffusion/api/cli) for additional server and generation options.
