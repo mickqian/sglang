@@ -518,6 +518,10 @@ class DenoisingStage(PipelineStage):
             not args.enable_torch_compile
             or not args.offload_during_compile
             or args.warmup_mode == "off"
+            # BCG captures the warmup forward: graphs taken while the DiT
+            # streams would replay its host-to-device weight copies on every
+            # serving step after the offload is undone.
+            or args.enable_breakable_cuda_graph is True
             or not self._owns_compile_warmup_lifecycle()
             or args.use_fsdp_inference
             or self._cache_dit_requested()
