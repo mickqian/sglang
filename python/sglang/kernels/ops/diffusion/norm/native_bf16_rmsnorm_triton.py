@@ -159,7 +159,9 @@ def _flat_row_stride(x: torch.Tensor) -> int | None:
     row_stride = x.stride(-2)
     expected_stride = row_stride * x.shape[-2]
     for dim in range(x.dim() - 3, -1, -1):
-        if x.stride(dim) != expected_stride:
+        # a size-1 dim is never stepped over, so its stride is irrelevant
+        # (a sequence-parallel narrow of a [1, S, H] tensor keeps the full one)
+        if x.shape[dim] != 1 and x.stride(dim) != expected_stride:
             return None
         expected_stride *= x.shape[dim]
     return row_stride

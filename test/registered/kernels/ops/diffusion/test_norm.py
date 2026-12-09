@@ -330,6 +330,34 @@ def test_rmsnorm_tanh_residual_fp32_statistics_matches_aten(shape, with_scale):
     assert (actual == expected).float().mean() > 0.75
 
 
+def test_native_bf16_rmsnorm_accepts_sequence_shard_views():
+    # A sequence-parallel narrow of [1, S, H] keeps the full batch stride; the
+    # batch dim has size 1, so the rows are still dense.
+    dim = 256
+    full = torch.randn(1, 40, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(full)
+    shard, residual_shard = full.narrow(1, 20, 20), residual.narrow(1, 20, 20)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    modulation = torch.randn(1, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    for fp32 in (False, True):
+        expected = rmsnorm_scale(full, weight, modulation, EPS, fp32)
+        actual = rmsnorm_scale(shard, weight, modulation, EPS, fp32)
+        assert actual is not None
+        assert torch.equal(actual, expected[:, 20:])
+        expected = rmsnorm_tanh_residual(
+            full, modulation, residual, weight, EPS, None, None, fp32
+        )
+        actual = rmsnorm_tanh_residual(
+            shard, modulation, residual_shard, weight, EPS, None, None, fp32
+        )
+        assert actual is not None
+        assert torch.equal(actual, expected[:, 20:])
+    # a size-2 batch with a gap between rows is still rejected
+    gapped = torch.randn(2, 40, dim, device=DEVICE, dtype=torch.bfloat16)
+    assert rmsnorm_scale(gapped.narrow(1, 0, 20), weight, modulation, EPS) is None
+
+
 @pytest.mark.parametrize("on_host", [True, False])
 def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
     # Host tensors and a hidden size past the kernel limit are both outside
