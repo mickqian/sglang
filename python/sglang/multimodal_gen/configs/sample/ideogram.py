@@ -179,6 +179,12 @@ class Ideogram46SamplingParams(Ideogram4SamplingParams):
     def image_request_extra_fields(cls):
         return super().image_request_extra_fields() | {"snapback"}
 
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
+        super().prepare_synthetic_warmup_request_for_queue(req, server_args)
+        # The shared warmup placeholder is 64x64, below the 256px minimum
+        # reference side. Warm the text-to-image path instead.
+        self.image_path = None
+
     def _align_resolution(self, pipeline_config):
         if self.height is not None and self.width is not None:
             pipeline_config.validate_canvas(self.width, self.height)

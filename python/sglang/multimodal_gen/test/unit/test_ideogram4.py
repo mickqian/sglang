@@ -270,6 +270,19 @@ class TestIdeogram4(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cfg.validate_canvas(*size)
 
+    def test_ideogram46_synthetic_warmup_drops_placeholder_reference(self):
+        from sglang.multimodal_gen.configs.sample.ideogram import (
+            Ideogram46SamplingParams,
+        )
+
+        # The shared 64x64 warmup image is below the 256px reference minimum.
+        params = Ideogram46SamplingParams(width=1024, height=1024)
+        params.image_path = ["warmup.png"]
+        server_args = SimpleNamespace(pipeline_config=Ideogram46PipelineConfig())
+        params.prepare_synthetic_warmup_request_for_queue(Mock(), server_args)
+        self.assertIsNone(params.image_path)
+        self.assertEqual((params.width, params.height), (1024, 1024))
+
     def test_ideogram46_compact_conditioning_preserves_reference_order(self):
         from sglang.multimodal_gen.runtime.models.dits.ideogram import (
             Ideogram46Transformer2DModel,
