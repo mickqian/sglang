@@ -581,6 +581,11 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
   assert.equal(fal.preset, undefined);
   assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+  }
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])

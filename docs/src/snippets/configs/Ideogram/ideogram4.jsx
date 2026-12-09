@@ -4,6 +4,9 @@ export const config = (() => {
       nf4: "ideogram-ai/ideogram-4-nf4",
       fp8: "ideogram-ai/ideogram-4-fp8",
       nvfp4: "Comfy-Org/Ideogram-4",
+      dev46: "ideogram-ai/Ideogram-4.6-dev",
+      dev46fp8: "ideogram-ai/Ideogram-4.6-dev-fp8",
+      dev46nf4: "ideogram-ai/Ideogram-4.6-dev-nf4",
       fast: "fal/ideogram-v4-fast",
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
@@ -21,6 +24,8 @@ export const config = (() => {
     env.push("HF_TOKEN=$HF_TOKEN");
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
+    if (s.checkpoint?.startsWith("dev46") && s.hw === "xeon")
+      errors.push("Choose an NVIDIA GPU for the Ideogram 4.6 dev recipes.");
     if (s.checkpoint === "fast")
       warnings.push(
         "Floating-point Fast inference bypasses its intended NVFP4 path and may degrade quality; use Instant for local inference.",
@@ -55,6 +60,9 @@ export const config = (() => {
         options: [
           { id: "nf4", label: "ideogram-4-nf4" },
           { id: "fp8", label: "ideogram-4-fp8" },
+          { id: "dev46", label: "4.6 dev BF16" },
+          { id: "dev46fp8", label: "4.6 dev FP8" },
+          { id: "dev46nf4", label: "4.6 dev NF4" },
           { id: "nvfp4", label: "Ideogram-4", disabled: (s) => s.hw === "xeon", disableReason: "NVFP4 requires a Blackwell GPU." },
           { id: "fast", label: "ideogram-v4-fast" },
           { id: "instant", label: "ideogram-v4-instant" },
@@ -168,7 +176,7 @@ export const config = (() => {
                   : "A cinematic poster of a quiet bookstore at dusk with elegant hand-lettered signage",
                 size: "1024x1024",
                 seed: 0,
-                ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: "V4_QUALITY_48" } : {}),
+                ...(["nf4", "fp8", "nvfp4"].includes(s.checkpoint || "nf4") ? { preset: "V4_QUALITY_48" } : {}),
               },
             },
             null,
