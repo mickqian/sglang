@@ -211,9 +211,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
-    # Ideogram's reference keeps the norm statistics in fp32; the
-    # BF16-native kernel rounds them, which lowers accumulation precision
-    ("high", FUSED_GATE_RMSNORM),
+    ("lossless", FUSED_GATE_RMSNORM),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),

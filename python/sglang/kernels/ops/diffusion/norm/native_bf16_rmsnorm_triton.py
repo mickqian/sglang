@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""BF16-native RMSNorm fusions shared by diffusion transformer models."""
+"""RMSNorm modulate/gate fusions shared by diffusion transformer models.
+
+The default kernels keep every statistic in BF16, as Z-Image's reference does.
+``fp32_statistics`` keeps the mean square and the normalization in FP32 and
+rounds once at the norm output, as ``F.rms_norm`` on BF16 input does.
+"""
 
 from __future__ import annotations
 
@@ -23,6 +28,13 @@ def _tanh(x):
 
 
 @triton.jit
+def _fp32_rmsnorm(x, weight, dim, eps):
+    xf = x.to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(xf * xf, axis=0) / dim + eps)
+    return (xf * rstd * weight.to(tl.float32)).to(tl.bfloat16)
+
+
+@triton.jit
 def _rmsnorm_scale_kernel(
     y_ptr,
     x_ptr,
@@ -34,22 +46,28 @@ def _rmsnorm_scale_kernel(
     dim: tl.constexpr,
     eps: tl.constexpr,
     block_dim: tl.constexpr,
+    FP32_STATS: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, block_dim)
     mask = offsets < dim
 
     x = tl.load(x_ptr + row * x_row_stride + offsets, mask=mask, other=0.0)
-    square = (x * x).to(tl.bfloat16)
-    mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
-    rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
-
     batch = row // seq_len
     weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0)
     scale = tl.load(
         scale_ptr + batch * scale_row_stride + offsets, mask=mask, other=0.0
     )
-    y = (((x * rstd).to(tl.bfloat16) * weight).to(tl.bfloat16) * scale).to(tl.bfloat16)
+    if FP32_STATS:
+        norm = _fp32_rmsnorm(x, weight, dim, eps)
+    else:
+        square = (x * x).to(tl.bfloat16)
+        mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
+        rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
+            tl.bfloat16
+        )
+        norm = ((x * rstd).to(tl.bfloat16) * weight).to(tl.bfloat16)
+    y = (norm * scale).to(tl.bfloat16)
     tl.store(y_ptr + row * dim + offsets, y, mask=mask)
 
 
@@ -75,6 +93,8 @@ def _rmsnorm_tanh_residual_kernel(
     HAS_PEER: tl.constexpr,
     WITH_SCALE: tl.constexpr,
     ROUND_SCALE_SQUARE: tl.constexpr,
+    FP32_STATS: tl.constexpr,
+    GATE_IS_TANH: tl.constexpr,
 ):
     # With HAS_PEER, x is the sum of two TP ranks' partials, rounded as their
     # all-reduce leaves it. With WITH_SCALE, also _rmsnorm_scale_kernel on the
@@ -85,9 +105,6 @@ def _rmsnorm_tanh_residual_kernel(
 
     x_offsets = row * x_row_stride + offsets
     x = load_partial_sum(x_ptr + x_offsets, peer_ptr + x_offsets, mask, HAS_PEER)
-    square = (x * x).to(tl.bfloat16)
-    mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
-    rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
 
     batch = row // seq_len
     gate = tl.load(gate_ptr + batch * gate_row_stride + offsets, mask=mask, other=0.0)
@@ -95,28 +112,44 @@ def _rmsnorm_tanh_residual_kernel(
         residual_ptr + row * residual_row_stride + offsets, mask=mask, other=0.0
     )
     weight = tl.load(weight_ptr + offsets, mask=mask, other=0.0)
-    norm = ((x * rstd).to(tl.bfloat16) * weight).to(tl.bfloat16)
-    gated = (_tanh(gate.to(tl.float32)).to(tl.bfloat16) * norm).to(tl.bfloat16)
+    if FP32_STATS:
+        norm = _fp32_rmsnorm(x, weight, dim, eps)
+    else:
+        square = (x * x).to(tl.bfloat16)
+        mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
+        rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
+            tl.bfloat16
+        )
+        norm = ((x * rstd).to(tl.bfloat16) * weight).to(tl.bfloat16)
+    if GATE_IS_TANH:
+        tanh_gate = gate
+    else:
+        tanh_gate = _tanh(gate.to(tl.float32)).to(tl.bfloat16)
+    gated = (tanh_gate * norm).to(tl.bfloat16)
     y = (residual + gated).to(tl.bfloat16)
     tl.store(y_ptr + row * dim + offsets, y, mask=mask)
 
     if WITH_SCALE:
         y = tl.where(mask, y, 0.0)
-        if ROUND_SCALE_SQUARE:
-            square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
-        else:
-            square = (y * y).to(tl.bfloat16)
-        mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
-        rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
-            tl.bfloat16
-        )
         scale_weight = tl.load(scale_weight_ptr + offsets, mask=mask, other=0.0)
         scale = tl.load(
             scale_ptr + batch * scale_row_stride + offsets, mask=mask, other=0.0
         )
-        z = (((y * rstd).to(tl.bfloat16) * scale_weight).to(tl.bfloat16) * scale).to(
-            tl.bfloat16
-        )
+        if FP32_STATS:
+            scaled_norm = _fp32_rmsnorm(y, scale_weight, dim, eps)
+        else:
+            if ROUND_SCALE_SQUARE:
+                square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(
+                    tl.bfloat16
+                )
+            else:
+                square = (y * y).to(tl.bfloat16)
+            mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
+            rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
+                tl.bfloat16
+            )
+            scaled_norm = ((y * rstd).to(tl.bfloat16) * scale_weight).to(tl.bfloat16)
+        z = (scaled_norm * scale).to(tl.bfloat16)
         tl.store(z_ptr + row * dim + offsets, z, mask=mask)
 
 
@@ -160,8 +193,9 @@ def rmsnorm_scale(
     weight: torch.Tensor,
     scale: torch.Tensor,
     eps: float,
+    fp32_statistics: bool = False,
 ) -> torch.Tensor | None:
-    """Apply BF16-native ``RMSNorm(x) * scale`` or return ``None``."""
+    """Apply ``RMSNorm(x) * scale`` or return ``None``."""
     if not _can_use_operand(x, weight, scale):
         return None
 
@@ -189,6 +223,7 @@ def rmsnorm_scale(
             dim,
             eps,
             block_dim=triton.next_power_of_2(dim),
+            FP32_STATS=fp32_statistics,
             num_warps=8,
         )
     return out
@@ -202,8 +237,13 @@ def rmsnorm_tanh_residual(
     eps: float,
     scale_weight: torch.Tensor | None = None,
     scale: torch.Tensor | None = None,
+    fp32_statistics: bool = False,
+    gate_is_tanh: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-    """BF16-native ``residual + tanh(gate) * RMSNorm(x)``, or ``None``.
+    """``residual + tanh(gate) * RMSNorm(x)``, or ``None``.
+
+    With ``gate_is_tanh`` the caller passes ``tanh(gate)`` itself, which keeps
+    its rounding and saves one ``exp`` per element.
 
     ``x`` may be a two-rank row-parallel layer's ``PartialSum``, which the
     kernel adds as it reads. With ``scale``, also returns ``rmsnorm_scale`` of
@@ -211,7 +251,16 @@ def rmsnorm_tanh_residual(
     """
     x, peer = split_partials(x)
     return _rmsnorm_tanh_residual(
-        x, peer, gate, residual, weight, eps, scale_weight, scale
+        x,
+        peer,
+        gate,
+        residual,
+        weight,
+        eps,
+        scale_weight,
+        scale,
+        fp32_statistics,
+        gate_is_tanh,
     )
 
 
@@ -225,6 +274,8 @@ def _rmsnorm_tanh_residual(
     eps: float,
     scale_weight: torch.Tensor | None,
     scale: torch.Tensor | None,
+    fp32_statistics: bool = False,
+    gate_is_tanh: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     if not _can_use_operand(x, weight, gate):
         return None
@@ -271,6 +322,7 @@ def _rmsnorm_tanh_residual(
     # keep the fused scale at Z-Image's validated width and use the original kernel elsewhere
     sm100_scale = (
         with_scale
+        and not fp32_statistics
         and torch.version.cuda is not None
         and torch.cuda.get_device_capability(x.device) == (10, 0)
     )
@@ -303,10 +355,12 @@ def _rmsnorm_tanh_residual(
             HAS_PEER=peer is not None,
             WITH_SCALE=fuse_scale,
             ROUND_SCALE_SQUARE=sm100_scale and fuse_scale,
+            FP32_STATS=fp32_statistics,
+            GATE_IS_TANH=gate_is_tanh,
             num_warps=8,
         )
     if with_scale and not fuse_scale:
-        scaled = rmsnorm_scale(out, scale_weight, scale, eps)
+        scaled = rmsnorm_scale(out, scale_weight, scale, eps, fp32_statistics)
     return (out, scaled) if with_scale else out
 
 

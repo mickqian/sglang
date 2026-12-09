@@ -283,6 +283,86 @@ class TestIdeogram4(unittest.TestCase):
         self.assertIsNone(params.image_path)
         self.assertEqual((params.width, params.height), (1024, 1024))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_ideogram_lossless_fusions_match_reference_block(self):
+        from sglang.kernels.ops.diffusion import FUSED_GATE_RMSNORM
+        from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
+            Qwen3VLTextRotaryEmbedding,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+            Ideogram4Transformer2DModel,
+            Ideogram4TransformerBlock,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            _QUALITY_FUSION_HANDLERS,
+        )
+
+        self.assertIn(("lossless", FUSED_GATE_RMSNORM), _QUALITY_FUSION_HANDLERS)
+        torch.manual_seed(0)
+        hidden, heads, tokens = 512, 2, 96
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+            return_value=1,
+        ):
+            block = Ideogram4TransformerBlock(
+                hidden_size=hidden,
+                intermediate_size=1024,
+                num_heads=heads,
+                norm_eps=1e-5,
+                adaln_dim=64,
+                supported_attention_backends=(AttentionBackendEnum.TORCH_SDPA,),
+                use_weight_only_fp8_linears=False,
+            )
+        for param in block.parameters():
+            torch.nn.init.normal_(param, std=0.05)
+        for name, param in block.named_parameters():
+            if "norm" in name:
+                torch.nn.init.normal_(param, mean=1.0, std=0.1)
+
+        class DenseAttention(torch.nn.Module):
+            def forward(self, q, k, v, attn_mask=None, attn_mask_meta=None):
+                q, k, v = (item.transpose(1, 2) for item in (q, k, v))
+                return F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
+
+        block.attention.attn = DenseAttention()
+        block = block.to("cuda", torch.bfloat16).eval()
+        model = Ideogram4Transformer2DModel.__new__(Ideogram4Transformer2DModel)
+        torch.nn.Module.__init__(model)
+        model.layers = torch.nn.ModuleList([block])
+        rotary = Qwen3VLTextRotaryEmbedding(
+            head_dim=hidden // heads, rope_theta=10000.0, mrope_section=[32, 48, 48]
+        ).to("cuda")
+        x = torch.randn(1, tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        position_ids = torch.randint(0, 64, (1, tokens, 3), device="cuda")
+        cos, sin = rotary(x, position_ids)
+        adaln = torch.randn(1, 1, 64, device="cuda", dtype=torch.bfloat16)
+        mask = torch.ones(1, tokens, dtype=torch.bool, device="cuda")
+
+        def run():
+            return block(
+                x,
+                cos=cos.unsqueeze(2),
+                sin=sin.unsqueeze(2),
+                adaln_input=adaln,
+                attn_mask=mask,
+                attn_mask_meta=None,
+                rope_cache=model._fused_rope_cache(x, cos, sin),
+            )
+
+        with torch.no_grad():
+            self.assertIsNone(model._fused_rope_cache(x, cos, sin))
+            reference = run()
+            self.assertTrue(FUSED_GATE_RMSNORM.mount(model))
+            try:
+                self.assertIsNotNone(model._fused_rope_cache(x, cos, sin))
+                fused = run()
+            finally:
+                FUSED_GATE_RMSNORM.unmount(model)
+            restored = run()
+        self.assertTrue(torch.equal(restored, reference))
+        error = (fused.float() - reference.float()).norm() / reference.float().norm()
+        self.assertLess(error.item(), 5e-3)
+
     def test_ideogram46_compact_conditioning_preserves_reference_order(self):
         from sglang.multimodal_gen.runtime.models.dits.ideogram import (
             Ideogram46Transformer2DModel,
