@@ -363,6 +363,45 @@ class TestIdeogram4(unittest.TestCase):
         error = (fused.float() - reference.float()).norm() / reference.float().norm()
         self.assertLess(error.item(), 5e-3)
 
+    def test_ideogram_sequence_shard_masks_only_the_tail(self):
+        import sglang.multimodal_gen.runtime.distributed.sp_shard_utils as sps
+        from sglang.multimodal_gen.runtime.layers.attention import (
+            build_varlen_mask_meta,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+            Ideogram4Transformer2DModel,
+        )
+
+        seq, dim = 7, 4
+        h = torch.arange(seq * dim, dtype=torch.float32).view(1, seq, dim)
+        cos = sin = torch.ones(1, seq, 8)
+        shard_fn = Ideogram4Transformer2DModel._shard_sequence
+        for rank in (0, 1):
+            with (
+                patch.object(sps, "get_sp_world_size", return_value=2),
+                patch.object(sps, "get_sp_parallel_rank", return_value=rank),
+            ):
+                # every token valid: no key mask, only the last rank's pad row
+                # is cut off by the tail metadata
+                mask = torch.ones(1, seq, dtype=torch.bool)
+                local, _, _, local_mask, meta = shard_fn(
+                    h, cos, sin, mask, build_varlen_mask_meta(mask)
+                )
+                self.assertEqual(local.shape, (1, 4, dim))
+                self.assertIsNone(local_mask)
+                self.assertEqual((meta["pad_start"], meta["pad_end"]), (7, 8))
+                torch.testing.assert_close(
+                    local[:, : 4 - rank], h[:, 4 * rank : 4 * rank + 4 - rank]
+                )
+                # left-padded prompts: the key mask is sharded with the rows
+                mask[:, :2] = False
+                _, _, _, local_mask, meta = shard_fn(
+                    h, cos, sin, mask, build_varlen_mask_meta(mask)
+                )
+                self.assertIsNone(meta)
+                expected = [[False, False, True, True], [True, True, True, False]]
+                self.assertEqual(local_mask.tolist(), [expected[rank]])
+
     def test_ideogram46_compact_conditioning_preserves_reference_order(self):
         from sglang.multimodal_gen.runtime.models.dits.ideogram import (
             Ideogram46Transformer2DModel,

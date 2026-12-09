@@ -24,8 +24,15 @@ from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfi
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
+    get_sp_world_size,
     get_tp_world_size,
     model_parallel_is_initialized,
+)
+from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+    build_shard_plan,
+    gather_seq,
+    shard_like,
+    tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
     USPAttention,
@@ -793,14 +800,20 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 (indicator == INPUT_IMAGE_LATENT_INDICATOR).long()
             )
         cos, sin = self.rotary_emb(h, position_ids)
-        rope_cache = self._fused_rope_cache(h, cos, sin)
-        cos = cos.unsqueeze(2)
-        sin = sin.unsqueeze(2)
         # ideogram uses -1 padding; varlen meta enables fa packed attention
         if attn_mask is None:
             attn_mask = segment_ids > 0
         if attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
+        seq_len = h.shape[1]
+        sharded = get_sp_world_size() > 1
+        if sharded:
+            h, cos, sin, attn_mask, attn_mask_meta = self._shard_sequence(
+                h, cos, sin, attn_mask, attn_mask_meta
+            )
+        rope_cache = self._fused_rope_cache(h, cos, sin)
+        cos = cos.unsqueeze(2)
+        sin = sin.unsqueeze(2)
         for layer in self.layers:
             h = layer(
                 h,
@@ -811,7 +824,38 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask_meta=attn_mask_meta,
                 rope_cache=rope_cache,
             )
-        return self.final_layer(h, c=adaln_input).to(torch.float32)
+        out = self.final_layer(h, c=adaln_input)
+        if sharded:
+            out = gather_seq(out, seq_len, dim=1)
+        return out.to(torch.float32)
+
+    @staticmethod
+    def _shard_sequence(h, cos, sin, attn_mask, attn_mask_meta):
+        """Split the packed text, reference and image sequence over the SP group.
+
+        Every rank gets an equal chunk; the last one carries the tail padding.
+        Without padding tokens in the request, attention masks only that tail
+        (varlen FA over [valid | pad]); otherwise the key mask is sharded with
+        it and gathered by the attention layer.
+        """
+        shard = build_shard_plan(h.shape[1])
+        h, cos, sin = (shard_like(t, shard) for t in (h, cos, sin))
+        all_valid = (
+            isinstance(attn_mask_meta, dict)
+            and "indices" in attn_mask_meta
+            and attn_mask_meta["indices"].shape[0] == attn_mask.numel()
+        )
+        if all_valid:
+            return h, cos, sin, None, tail_attn_meta(shard, h.shape[0], h.device)
+        if shard.num_pad:
+            attn_mask = torch.cat(
+                [attn_mask, attn_mask.new_zeros(attn_mask.shape[0], shard.num_pad)],
+                dim=1,
+            )
+        attn_mask = attn_mask.narrow(
+            1, shard.sp_rank * shard.local_len, shard.local_len
+        )
+        return h, cos, sin, attn_mask.contiguous(), None
 
     def _fused_rope_cache(self, h, cos, sin):
         """Per-token ``[cos | sin]`` half tables for the fused QK-norm + RoPE kernel."""
