@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
@@ -93,6 +94,9 @@ class Ideogram4SamplingParams(SamplingParams):
     num_inference_steps: int | None = None
     guidance_scale: float | None = None
     preset: str = "V4_DEFAULT_20"
+    # The preset fixes the step count, so a warmup probe rebuilt with the
+    # warmup's step count fails __post_init__; report the OOM instead.
+    supports_warmup_lightening: ClassVar[bool] = False
 
     @classmethod
     def image_request_extra_fields(cls) -> frozenset[str]:
@@ -178,6 +182,12 @@ class Ideogram46SamplingParams(Ideogram4SamplingParams):
     @classmethod
     def image_request_extra_fields(cls):
         return super().image_request_extra_fields() | {"snapback"}
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
+        super().prepare_synthetic_warmup_request_for_queue(req, server_args)
+        # The shared warmup placeholder is 64x64, below the 256px minimum
+        # reference side. Warm the text-to-image path instead.
+        self.image_path = None
 
     def _align_resolution(self, pipeline_config):
         if self.height is not None and self.width is not None:

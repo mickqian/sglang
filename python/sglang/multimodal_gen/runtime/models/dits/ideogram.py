@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_fused_inplace_qknorm_rope,
+    fused_qknorm_rope_out_of_place,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
@@ -22,8 +24,15 @@ from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfi
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
+    get_sp_world_size,
     get_tp_world_size,
     model_parallel_is_initialized,
+)
+from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+    build_shard_plan,
+    gather_seq,
+    shard_like,
+    tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
     USPAttention,
@@ -112,6 +121,41 @@ def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             logger=logger,
         )
     return F.silu(a) * b
+
+
+def _fused_qknorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: nn.Module,
+    norm_k: nn.Module,
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-head RMSNorm and RoPE for Q and K in one kernel.
+
+    Reads the strided views of the packed QKV projection and writes contiguous
+    Q/K. The norm output and both RoPE products round to BF16 as the separate
+    reference kernels do.
+    """
+    cos_sin_cache, positions = rope_cache
+    heads, head_dim = q.shape[-2:]
+    q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+    fused_qknorm_rope_out_of_place(
+        q.reshape(-1, heads, head_dim),
+        k.reshape(-1, heads, head_dim),
+        q_out.view(-1, heads, head_dim),
+        k_out.view(-1, heads, head_dim),
+        norm_q.weight,
+        norm_k.weight,
+        cos_sin_cache,
+        positions,
+        is_neox=True,
+        eps=norm_q.eps,
+        head_dim=head_dim,
+        rope_dim=cos_sin_cache.shape[-1],
+        round_norm_before_rope=True,
+    )
+    return q_out, k_out
 
 
 class Ideogram4RMSNorm(nn.Module):
@@ -309,15 +353,18 @@ class Ideogram4Attention(nn.Module):
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
 
-    def forward(self, x, cos, sin, attn_mask, attn_mask_meta):
+    def forward(self, x, cos, sin, attn_mask, attn_mask_meta, rope_cache=None):
         batch_size, seq_len, _ = x.shape
         qkv = self.qkv(x).view(
             batch_size, seq_len, 3, self.local_num_heads, self.head_dim
         )
         q, k, v = qkv.unbind(dim=2)
-        q = self.norm_q(q)
-        k = self.norm_k(k)
-        q, k = _ideogram_rope(q, k, cos, sin)
+        if rope_cache is not None:
+            q, k = _fused_qknorm_rope(q, k, self.norm_q, self.norm_k, rope_cache)
+        else:
+            q = self.norm_q(q)
+            k = self.norm_k(k)
+            q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
         return self.o(out)
@@ -370,7 +417,7 @@ def _norm_scale(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``RMSNorm(x) * (1 + scale)``, fused at high quality."""
+    """``RMSNorm(x) * (1 + scale)``, one kernel from lossless quality."""
     if enable_fused:
         y = fused_rmsnorm_scale(
             x,
@@ -404,11 +451,12 @@ def _gate_residual(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``residual + tanh(gate) * RMSNorm(x)``, fused at high quality."""
+    """``residual + tanh(gate) * RMSNorm(x)``, one kernel from lossless quality."""
+    tanh_gate = torch.tanh(gate)
     if enable_fused:
         y = fused_rmsnorm_tanh_residual(
             x,
-            gate,
+            tanh_gate,
             residual,
             norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous(),
             norm.eps,
@@ -416,7 +464,6 @@ def _gate_residual(
         if y is not None:
             return y
     normed = norm(x)
-    tanh_gate = torch.tanh(gate)
     if (
         not torch.compiler.is_compiling()
         and x.is_cuda
@@ -460,10 +507,10 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm1 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
-        # high-tier fusion sites: each RMSNorm modulate/gate chain
-        # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
-        # default (bit-exact reference path); mounted per batch by the
-        # denoising stage.
+        # lossless-tier fusion sites: each RMSNorm modulate/gate chain
+        # collapses into one Triton kernel with F.rms_norm's FP32 statistics,
+        # and Q/K norm + RoPE into another. Mounted per batch by the denoising
+        # stage; exact keeps the reference chain.
         FUSED_GATE_RMSNORM.mark(
             self, ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
         )
@@ -476,7 +523,9 @@ class Ideogram4TransformerBlock(nn.Module):
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
 
-    def forward(self, x, cos, sin, adaln_input, attn_mask, attn_mask_meta):
+    def forward(
+        self, x, cos, sin, adaln_input, attn_mask, attn_mask_meta, rope_cache=None
+    ):
         scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaln_modulation(
             adaln_input
         ).chunk(4, dim=-1)
@@ -489,6 +538,7 @@ class Ideogram4TransformerBlock(nn.Module):
             sin=sin,
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
+            rope_cache=rope_cache if enable_fused else None,
         )
         x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, enable_fused)
         ffn_out = self.feed_forward(
@@ -674,20 +724,19 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         if not self.rotary_emb.inv_freq.is_meta:
             return
         cfg = self.config
+        # Build the table on the CPU, as the reference does: CUDA's pow rounds
+        # some entries differently, and image positions start at 65536, which
+        # turns a last-place difference into a visible angle error.
         inv_freq = 1.0 / (
             cfg.rope_theta
             ** (
-                torch.arange(
-                    0,
-                    cfg.attention_head_dim,
-                    2,
-                    dtype=torch.float32,
-                    device=self.input_proj.weight.device,
-                )
+                torch.arange(0, cfg.attention_head_dim, 2, dtype=torch.float32)
                 / cfg.attention_head_dim
             )
         )
-        self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.rotary_emb.register_buffer(
+            "inv_freq", inv_freq.to(self.input_proj.weight.device), persistent=False
+        )
 
     def project_llm_features(
         self, llm_features: torch.Tensor, indicator: torch.Tensor
@@ -750,13 +799,20 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 (indicator == INPUT_IMAGE_LATENT_INDICATOR).long()
             )
         cos, sin = self.rotary_emb(h, position_ids)
-        cos = cos.unsqueeze(2)
-        sin = sin.unsqueeze(2)
         # ideogram uses -1 padding; varlen meta enables fa packed attention
         if attn_mask is None:
             attn_mask = segment_ids > 0
         if attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
+        seq_len = h.shape[1]
+        sharded = get_sp_world_size() > 1
+        if sharded:
+            h, cos, sin, attn_mask, attn_mask_meta = self._shard_sequence(
+                h, cos, sin, attn_mask, attn_mask_meta
+            )
+        rope_cache = self._fused_rope_cache(h, cos, sin)
+        cos = cos.unsqueeze(2)
+        sin = sin.unsqueeze(2)
         for layer in self.layers:
             h = layer(
                 h,
@@ -765,8 +821,65 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 adaln_input=adaln_input,
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
+                rope_cache=rope_cache,
             )
-        return self.final_layer(h, c=adaln_input).to(torch.float32)
+        out = self.final_layer(h, c=adaln_input)
+        if sharded:
+            out = gather_seq(out, seq_len, dim=1)
+        return out.to(torch.float32)
+
+    @staticmethod
+    def _shard_sequence(h, cos, sin, attn_mask, attn_mask_meta):
+        """Split the packed text, reference and image sequence over the SP group.
+
+        Every rank gets an equal chunk; the last one carries the tail padding.
+        Without padding tokens in the request, attention masks only that tail
+        (varlen FA over [valid | pad]); otherwise the key mask is sharded with
+        it and gathered by the attention layer.
+        """
+        shard = build_shard_plan(h.shape[1])
+        h, cos, sin = (shard_like(t, shard) for t in (h, cos, sin))
+        all_valid = (
+            isinstance(attn_mask_meta, dict)
+            and "indices" in attn_mask_meta
+            and attn_mask_meta["indices"].shape[0] == attn_mask.numel()
+        )
+        if all_valid:
+            return h, cos, sin, None, tail_attn_meta(shard, h.shape[0], h.device)
+        if shard.num_pad:
+            attn_mask = torch.cat(
+                [attn_mask, attn_mask.new_zeros(attn_mask.shape[0], shard.num_pad)],
+                dim=1,
+            )
+        attn_mask = attn_mask.narrow(
+            1, shard.sp_rank * shard.local_len, shard.local_len
+        )
+        return h, cos, sin, attn_mask.contiguous(), None
+
+    def _fused_rope_cache(self, h, cos, sin):
+        """Per-token ``[cos | sin]`` half tables for the fused QK-norm + RoPE kernel."""
+        attention = self.layers[0].attention
+        if not (
+            FUSED_GATE_RMSNORM.is_enabled(self.layers[0])
+            and not torch.compiler.is_compiling()
+            and h.is_cuda
+            and h.dtype is torch.bfloat16
+            and attention.norm_q.weight.dtype is torch.bfloat16
+            and can_use_fused_inplace_qknorm_rope(
+                attention.head_dim,
+                attention.head_dim,
+                True,
+                h.dtype,
+                cos.dtype,
+                round_norm_before_rope=True,
+            )
+        ):
+            return None
+        # Qwen3 MRoPE repeats each frequency over both halves of the head.
+        half = cos.shape[-1] // 2
+        cache = torch.cat([cos[..., :half], sin[..., :half]], dim=-1)
+        cache = cache.reshape(-1, cache.shape[-1]).contiguous()
+        return cache, torch.arange(cache.shape[0], device=h.device)
 
 
 class Ideogram46Transformer2DModel(Ideogram4Transformer2DModel):

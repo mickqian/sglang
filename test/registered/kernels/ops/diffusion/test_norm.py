@@ -11,6 +11,8 @@ is organized by *kernel*, and each section states which oracle it is held to:
   ``None``).
 - ``rmsnorm_scale`` / ``rmsnorm_tanh_residual`` -> a bf16-native reference that
   reproduces Z-Image's own norm, with a tolerance for Triton's exp-based tanh.
+  Their ``fp32_statistics`` mode -> the ``F.rms_norm`` chain, within one BF16
+  unit in the last place.
 - the CuTe-DSL fused norm+scale/shift -> an fp32 reference chain.
 
 The FlyDSL norms live in ``test_norm_flydsl.py``: they are ROCm gfx950-only,
@@ -264,6 +266,96 @@ def test_rmsnorm_tanh_residual_matches_native_bf16(shape):
     torch.testing.assert_close(
         actual, (residual + gated).to(torch.bfloat16), atol=4e-2, rtol=2e-2
     )
+
+
+# One BF16 unit in the last place, relative to the element.
+_BF16_ULP = 2.0**-7
+
+
+@pytest.mark.parametrize("shape", [(1, 32, 4608), (2, 17, 256)])
+def test_rmsnorm_scale_fp32_statistics_matches_aten(shape):
+    # F.rms_norm keeps its statistics in FP32 and rounds the norm output once;
+    # only the reduction order may differ.
+    batch, _, dim = shape
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    actual = rmsnorm_scale(x, weight, scale, EPS, True)
+    expected = F.rms_norm(x, (dim,), weight, EPS) * scale
+    assert actual is not None
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=2 * _BF16_ULP)
+    assert (actual == expected).float().mean() > 0.99
+
+
+@pytest.mark.parametrize("shape", [(1, 32, 4608), (2, 17, 256)])
+@pytest.mark.parametrize("with_scale", [False, True])
+def test_rmsnorm_tanh_residual_fp32_statistics_matches_aten(shape, with_scale):
+    batch, _, dim = shape
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    tanh_gate = torch.tanh(
+        torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+    )
+    residual = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale_weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    expected = residual + tanh_gate * F.rms_norm(x, (dim,), weight, EPS)
+    actual = rmsnorm_tanh_residual(
+        x,
+        tanh_gate,
+        residual,
+        weight,
+        EPS,
+        scale_weight if with_scale else None,
+        scale if with_scale else None,
+        True,
+        True,
+    )
+    assert actual is not None
+    if with_scale:
+        actual, scaled = actual
+        torch.testing.assert_close(
+            scaled,
+            F.rms_norm(actual, (dim,), scale_weight, EPS) * scale,
+            atol=1e-6,
+            rtol=2 * _BF16_ULP,
+        )
+    # The kernel adds the unrounded FP32 product, where the reference rounds
+    # it to BF16 first. The sum can cancel, so bound the error by the last
+    # place of the larger addend.
+    bound = 2 * _BF16_ULP * torch.maximum(residual.abs(), expected.abs()).float()
+    assert ((actual.float() - expected.float()).abs() <= bound + 1e-6).all()
+    assert (actual == expected).float().mean() > 0.75
+
+
+def test_native_bf16_rmsnorm_accepts_sequence_shard_views():
+    # A sequence-parallel narrow of [1, S, H] keeps the full batch stride; the
+    # batch dim has size 1, so the rows are still dense.
+    dim = 256
+    full = torch.randn(1, 40, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(full)
+    shard, residual_shard = full.narrow(1, 20, 20), residual.narrow(1, 20, 20)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    modulation = torch.randn(1, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    for fp32 in (False, True):
+        expected = rmsnorm_scale(full, weight, modulation, EPS, fp32)
+        actual = rmsnorm_scale(shard, weight, modulation, EPS, fp32)
+        assert actual is not None
+        assert torch.equal(actual, expected[:, 20:])
+        expected = rmsnorm_tanh_residual(
+            full, modulation, residual, weight, EPS, None, None, fp32
+        )
+        actual = rmsnorm_tanh_residual(
+            shard, modulation, residual_shard, weight, EPS, None, None, fp32
+        )
+        assert actual is not None
+        assert torch.equal(actual, expected[:, 20:])
+    # a size-2 batch with a gap between rows is still rejected
+    gapped = torch.randn(2, 40, dim, device=DEVICE, dtype=torch.bfloat16)
+    assert rmsnorm_scale(gapped.narrow(1, 0, 20), weight, modulation, EPS) is None
 
 
 @pytest.mark.parametrize("on_host", [True, False])

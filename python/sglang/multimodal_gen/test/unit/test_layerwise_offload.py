@@ -1591,6 +1591,26 @@ def test_streamed_parameters_opt_out_of_prepared_kernel_caches(monkeypatch):
     )
 
 
+def test_compile_warmup_keeps_dit_resident_under_breakable_cuda_graph():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+        DenoisingStage,
+    )
+
+    module = Mock()
+    stage = SimpleNamespace(
+        server_args=SimpleNamespace(
+            enable_torch_compile=True,
+            offload_during_compile=True,
+            warmup_mode="auto",
+            enable_breakable_cuda_graph=True,
+        ),
+        _offloaded_dit_modules_for_compile=[],
+    )
+    DenoisingStage._maybe_offload_during_compile(stage, module)
+    module.configure_layerwise_offload.assert_not_called()
+    assert stage._offloaded_dit_modules_for_compile == []
+
+
 def test_disable_offload_short_circuits_residency_release(monkeypatch):
     """disable_offload() must make later layerwise calls no-ops.
 

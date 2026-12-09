@@ -211,9 +211,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
-    # Ideogram's reference keeps the norm statistics in fp32; the
-    # BF16-native kernel rounds them, which lowers accumulation precision
-    ("high", FUSED_GATE_RMSNORM),
+    ("lossless", FUSED_GATE_RMSNORM),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),
@@ -520,6 +518,8 @@ class DenoisingStage(PipelineStage):
             not args.enable_torch_compile
             or not args.offload_during_compile
             or args.warmup_mode == "off"
+            # BCG captures the warmup forward, so it must not stream the DiT
+            or args.enable_breakable_cuda_graph is True
             or not self._owns_compile_warmup_lifecycle()
             or args.use_fsdp_inference
             or self._cache_dit_requested()

@@ -7,13 +7,13 @@ Triton kernels
 (:mod:`sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton`) fuse each
 chain into a single kernel (RMSNorm + tanh + mul + add in one pass).
 
-Z-Image mounts those kernels unconditionally because they reproduce its own
-native-bf16 reference RMSNorm. Ideogram's reference norm is ``F.rms_norm``
-(fp32 internal statistics), so the fused path is numerically close (the norm
-statistics round through bf16) but **not bit-exact**. Following the
-fused-linear-GELU precedent, sites are therefore mounted only for
-``quality="high"`` requests at batch boundaries; the default ``"exact"`` path
-keeps the unmodified reference chain bit-for-bit.
+Z-Image mounts the BF16-native kernels unconditionally because they reproduce
+its own native-bf16 reference RMSNorm. Ideogram's reference norm is
+``F.rms_norm`` (FP32 internal statistics), so its sites run the kernels'
+``fp32_statistics`` mode: the same reduction precision and the same rounding
+of the norm output, with only the reduction order left to differ. That keeps
+the reference math and precision, so the sites mount from ``quality="lossless"``
+at batch boundaries; ``"exact"`` keeps the unmodified reference chain.
 
 Mounting is all-or-nothing per transformer: if any marked site fails the
 static guards (non-bf16 norm weight, hidden size above the kernel limit, ...)
@@ -41,22 +41,24 @@ def fused_rmsnorm_scale(
         rmsnorm_scale,
     )
 
-    return rmsnorm_scale(x, weight, scale, eps)
+    return rmsnorm_scale(x, weight, scale, eps, True)
 
 
 def fused_rmsnorm_tanh_residual(
     x: torch.Tensor,
-    gate: torch.Tensor,
+    tanh_gate: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
 ) -> torch.Tensor | None:
-    """``residual + tanh(gate) * RMSNorm(x, weight, eps)`` fused (or None)."""
+    """``residual + tanh_gate * RMSNorm(x, weight, eps)`` fused (or None)."""
     from sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton import (
         rmsnorm_tanh_residual,
     )
 
-    return rmsnorm_tanh_residual(x, gate, residual, weight, eps)
+    return rmsnorm_tanh_residual(
+        x, tanh_gate, residual, weight, eps, None, None, True, True
+    )
 
 
 def _static_reject_reason(site: nn.Module) -> str | None:
