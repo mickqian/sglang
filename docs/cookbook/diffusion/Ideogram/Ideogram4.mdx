@@ -67,6 +67,27 @@ export MODEL_ID=ideogram-ai/Ideogram-4.6-dev
 sglang serve --model-path "$MODEL_ID" --num-gpus 1 --dit-cpu-offload false --port 30010
 ```
 
+On several H200s, sequence parallelism is faster than tensor parallelism. `--num-gpus` alone selects Ulysses; with four GPUs the 18 attention heads do not split evenly, so the server gathers K/V across ranks instead. Add `--encoder-parallel replicate` to keep the text encoder unsharded; the output then matches one GPU bit for bit, at the same speed.
+
+```bash
+sglang serve --model-path "$MODEL_ID" --num-gpus 4 --encoder-parallel replicate --port 30010
+```
+
+| GPUs (H200) | Sequence parallel | Tensor parallel |
+| --- | ---: | ---: |
+| 1 | 1.67 s | - |
+| 2 | 1.02 s | 1.05 s |
+| 3 | 0.74 s | 0.82 s |
+| 4 | 0.65 s | 0.69 s (TP 2, ring 2) |
+
+These are warm 1024x1024 requests with the BF16 checkpoint.
+
+A single RTX 5090 (32 GB) serves the FP8 and NF4 checkpoints with the default placement: the DiT stays on the GPU, and the text encoder and VAE are offloaded layer by layer. A warm 1024x1024 request takes 5.7 s (FP8) or 5.2 s (NF4). With FP8, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` keeps the weights in FP8, which halves peak memory (28 to 14 GB) at the same speed.
+
+```bash
+sglang serve --model-path ideogram-ai/Ideogram-4.6-dev-nf4 --num-gpus 1 --port 30010
+```
+
 Use the command picker's generation request, or use an ordered set of source images with the edit endpoint. Omitting `size` preserves the first image's dimensions. Pass `-F 'size=1024x1024'` to set an explicit canvas.
 
 ```bash
