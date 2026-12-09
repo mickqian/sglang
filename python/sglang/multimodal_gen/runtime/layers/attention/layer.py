@@ -1412,6 +1412,26 @@ class USPAttention(nn.Module):
                 if tail_fa:
                     assert 0 <= meta_pad_start < meta_pad_end <= seq
                     cu_tail = attn_mask_meta.get("cu_seqlens_tail")
+                    if bs == 1 and meta_pad_end == seq:
+                        # One row: attend over the valid prefix with the dense
+                        # call the single-rank path makes (static scheduler),
+                        # so a padded shard reproduces it bit for bit.
+                        out = flash_attn_varlen_func(
+                            q=q[:, :meta_pad_start],
+                            k=k[:, :meta_pad_start],
+                            v=v[:, :meta_pad_start],
+                            cu_seqlens_q=None,
+                            cu_seqlens_k=None,
+                            max_seqlen_q=meta_pad_start,
+                            max_seqlen_k=meta_pad_start,
+                            softmax_scale=self.softmax_scale,
+                            causal=False,
+                            ver=_fa_backend.fa_ver,
+                        )
+                        # Match the packed paths: masked query rows read as zeros.
+                        return torch.nn.functional.pad(
+                            out, (0, 0, 0, 0, 0, seq - meta_pad_start)
+                        )
                     if cu_tail is not None and meta_pad_end == seq:
                         # Zero-copy tail path: run varlen FA straight over the
                         # padded layout, each row split into [valid | pad]
