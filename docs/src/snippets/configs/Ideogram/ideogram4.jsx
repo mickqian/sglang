@@ -39,9 +39,10 @@ export const config = (() => {
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "b200", "xeon"],
+    supportedHardware: ["cuda", "h200", "b200", "xeon"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
+      { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
     groupHardware: false,
@@ -65,18 +66,15 @@ export const config = (() => {
       defaultSelection: defaults,
       resource: {
         limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
-        verifiedRecipes: ["cuda", "b200", "xeon"].map((hw) => {
-          const s = { ...defaults, hw };
-          const p = plan(s);
-          return {
-            ...s,
-            id: hw + "-documented",
-            gpus_per_node: p.gpus,
-            ...p.topology,
-            default: true,
-            unverified: true,
-          };
-        }),
+        verifiedRecipes: [
+          ...["cuda", "b200", "xeon"].map((hw) => ({
+            ...defaults, hw, id: hw + "-documented", default: true, unverified: true,
+          })),
+          ...["nf4", "fp8"].map((checkpoint) => ({
+            ...defaults, hw: "h200", checkpoint, id: "h200-" + checkpoint,
+            default: checkpoint === "nf4",
+          })),
+        ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
           const p = plan(s);
@@ -103,7 +101,9 @@ export const config = (() => {
               }
             : p.topology;
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
-        const status = errors.length ? "error" : "unverified";
+        const verified =
+          errors.length === 0 && s.hw === "h200" && ["fp8", "nf4"].includes(s.checkpoint);
+        const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
         const automaticSP =
@@ -116,7 +116,7 @@ export const config = (() => {
         return {
           match: { hw: s.hw },
           nnodes: 1,
-          verified: false,
+          verified,
           flags,
           env: p.env || [],
           builder: {
@@ -125,7 +125,7 @@ export const config = (() => {
             errors,
             warnings: [
               ...(p.warnings || []),
-              "Documented recipe; this exact server and request combination has not been HTTP-verified.",
+              ...(verified ? [] : ["This exact server and request combination has not been HTTP-verified."]),
             ],
             verification: { serve: status, request: status },
           },
@@ -146,30 +146,41 @@ export const config = (() => {
           JSON.stringify(
             {
               model: modelOf(s),
-              prompt: "A quiet lakeside cabin at sunrise",
-              n: 1,
-              response_format: "b64_json",
-              ...{
-                prompt: ["fast", "instant"].includes(s.checkpoint)
-                  ? JSON.stringify({
-                      high_level_description:
-                        "A bold typographic poster centered on the exact words INSTANT BY FAL, printed in black and electric orange on warm white paper.",
+              prompt: JSON.stringify(
+                ["fast", "instant"].includes(s.checkpoint)
+                  ? {
+                      high_level_description: "A bold typographic poster centered on the exact words INSTANT BY FAL, printed in black and electric orange on warm white paper.",
                       compositional_deconstruction: {
                         background: "Warm white textured paper with generous negative space.",
-                        elements: [
-                          {
-                            type: "text",
-                            text: "INSTANT BY FAL",
-                            desc: "Large uppercase geometric sans-serif lettering, precisely centered.",
-                          },
-                        ],
+                        elements: [{
+                          type: "text",
+                          bbox: [100, 350, 900, 650],
+                          text: "INSTANT BY FAL",
+                          desc: "Large uppercase geometric sans-serif lettering, precisely centered.",
+                          color_palette: ["#161616", "#F46821"],
+                        }],
                       },
-                    })
-                  : "A cinematic poster of a quiet bookstore at dusk with elegant hand-lettered signage",
-                size: "1024x1024",
-                seed: 0,
-                ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: "V4_QUALITY_48" } : {}),
-              },
+                    }
+                  : {
+                      high_level_description: "A quiet bookstore at dusk with a hand-lettered OPEN sign.",
+                      compositional_deconstruction: {
+                        background: "A blue storefront lit by warm light from the window.",
+                        elements: [{
+                          type: "text",
+                          bbox: [350, 400, 650, 600],
+                          text: "OPEN",
+                          desc: "Cream lettering centered on the glass door.",
+                          color_palette: ["#FFF0CB"],
+                        }],
+                      },
+                    },
+              ),
+              n: 1,
+              response_format: "b64_json",
+              output_format: "png",
+              size: "1024x1024",
+              seed: 0,
+              ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: "V4_QUALITY_48" } : {}),
             },
             null,
             2,

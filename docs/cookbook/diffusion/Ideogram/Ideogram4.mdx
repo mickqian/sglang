@@ -50,6 +50,17 @@ Choose NF4 when memory is the primary constraint, FP8/NVFP4 for supported accele
 
 The fal repositories contain only the transformer component. When either model ID is passed directly to `--model-path`, SGLang loads the text encoder, tokenizer, VAE, and scheduler from the `ideogram-ai/ideogram-4-nf4-diffusers` revision referenced by fal's model cards, then runs the distilled transformer without the unconditional branch.
 
+### Single H200 latency
+
+At 1024×1024 and batch size 1, the official FP8 checkpoint completed the default 20-step request in 5.89 seconds. NF4 took 6.54 seconds and saved 47.7 GiB of peak reserved GPU memory.
+
+| Checkpoint | Turbo · 12 steps | Default · 20 steps | Quality · 48 steps | Peak reserved GPU memory |
+| --- | ---: | ---: | ---: | ---: |
+| FP8 | 3.57 s | 5.89 s | 13.96 s | 68.6 GiB |
+| NF4 | 3.94 s | 6.54 s | 15.54 s | 20.9 GiB |
+
+Measurements used SGLang commit `503e9d07c862`. Each latency is the median of three sequential requests after one warmup per preset. The local HTTP client alternated two structured captions with seed 42 and decoded the returned PNG from Base64. The server used eager execution with the DiTs resident, automatic placement for the remaining components, and the default FP8 dequantization cache. About 81 GiB was free before each server started. Memory is the image worker's PyTorch peak reserved memory across the three presets.
+
 ## 3. Serve the model
 
 NF4:
@@ -151,17 +162,33 @@ The released Fast weights are stored in a floating-point pre-pack form and can b
 
 ```python Example
 import base64
+import json
+
 from openai import OpenAI
 
 client = OpenAI(api_key="EMPTY", base_url="http://localhost:30010/v1")
 
 response = client.images.generate(
     model="ideogram-ai/ideogram-4-nf4",
-    prompt="A cinematic poster of a quiet bookstore at dusk with elegant hand-lettered signage",
+    prompt=json.dumps({
+        "high_level_description": "A quiet bookstore at dusk with a hand-lettered OPEN sign.",
+        "compositional_deconstruction": {
+            "background": "A blue storefront lit by warm light from the window.",
+            "elements": [
+                {
+                    "type": "text",
+                    "bbox": [350, 400, 650, 600],
+                    "text": "OPEN",
+                    "desc": "Cream lettering centered on the glass door.",
+                    "color_palette": ["#FFF0CB"],
+                }
+            ],
+        },
+    }),
     size="1024x1024",
     n=1,
     response_format="b64_json",
-    extra_body={"preset": "V4_QUALITY_48", "seed": 0},
+    extra_body={"preset": "V4_QUALITY_48", "seed": 0, "output_format": "png"},
 )
 
 image_bytes = base64.b64decode(response.data[0].b64_json)
@@ -185,8 +212,10 @@ prompt = json.dumps(
             "elements": [
                 {
                     "type": "text",
+                    "bbox": [100, 350, 900, 650],
                     "text": "INSTANT BY FAL",
                     "desc": "Large uppercase geometric sans-serif lettering, precisely centered.",
+                    "color_palette": ["#161616", "#F46821"],
                 }
             ],
         },
