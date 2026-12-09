@@ -52,14 +52,27 @@ The fal repositories contain only the transformer component. When either model I
 
 ### Single H200 latency
 
-At 1024×1024 and batch size 1, the official FP8 checkpoint completed the default 20-step request in 5.89 seconds. NF4 took 6.54 seconds and saved 47.7 GiB of peak reserved GPU memory.
+At 1024×1024 and batch size 1, the official FP8 checkpoint completed the default 20-step request in 5.89 seconds. NF4 took 6.53 seconds and saved 48.7 GiB of peak reserved GPU memory.
 
 | Checkpoint | Turbo · 12 steps | Default · 20 steps | Quality · 48 steps | Peak reserved GPU memory |
 | --- | ---: | ---: | ---: | ---: |
-| FP8 | 3.57 s | 5.89 s | 13.96 s | 68.6 GiB |
-| NF4 | 3.94 s | 6.54 s | 15.54 s | 20.9 GiB |
+| FP8 | 3.55 s | 5.89 s | 13.98 s | 69.6 GiB |
+| NF4 | 3.96 s | 6.53 s | 15.54 s | 20.9 GiB |
 
-Measurements used SGLang commit `503e9d07c862`. Each latency is the median of three sequential requests after one warmup per preset. The local HTTP client alternated two structured captions with seed 42 and decoded the returned PNG from Base64. The server used eager execution with the DiTs resident, automatic placement for the remaining components, and the default FP8 dequantization cache. About 81 GiB was free before each server started. Memory is the image worker's PyTorch peak reserved memory across the three presets.
+Measurements used SGLang commit `b4828c624ae8` with checkpoint-matched rotary precision. Each latency is the median of three sequential requests after one warmup per preset. The local HTTP client alternated two structured captions with seed 42 and decoded the returned PNG from Base64. The server used eager execution with the DiTs resident, automatic placement for the remaining components, and the default FP8 dequantization cache. About 81 GiB was free before each server started. Memory is the image worker's PyTorch peak reserved memory across the three presets.
+
+For FP8 on a memory-constrained H200, setting `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` reduced the peak to 26.4 GiB and increased the default 20-step median to 7.58 seconds. The seeded bookstore output matched the cached FP8 output pixel for pixel.
+
+### Single RTX 5090 latency
+
+On a 32 GB RTX 5090, the 1024×1024 default 20-step preset gave the following warm HTTP medians under the same timing protocol. Both recipes used PyTorch SDPA.
+
+| Checkpoint | Latency | Peak reserved GPU memory | Component placement |
+| --- | ---: | ---: | --- |
+| NF4 | 17.55 s | 22.9 GiB | All components resident |
+| FP8 | 18.63 s | 30.0 GiB | DiTs resident, text encoder and VAE offloaded, FP8 dequantization cache disabled |
+
+FP8 with all components resident ran out of memory on a subsequent request. Select **RTX 5090** in the deployment picker to use the measured placement.
 
 ## 3. Serve the model
 

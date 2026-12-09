@@ -19,6 +19,15 @@ export const config = (() => {
     const errors = [];
     if (s.hw === "xeon") env.push("SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu");
     env.push("HF_TOKEN=$HF_TOKEN");
+    if (s.hw === "rtx5090" && ["nf4", "fp8"].includes(s.checkpoint)) {
+      flags.push("--attention-backend torch_sdpa");
+      if (s.checkpoint === "fp8") {
+        env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
+        flags.push("--component-residency dit=resident text_encoder=component-offload vae=component-offload");
+      } else {
+        flags.push("--component-residency all=resident");
+      }
+    }
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint === "fast")
@@ -39,10 +48,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "h200", "b200", "xeon"],
+    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "xeon"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
+      { id: "rtx5090", label: "RTX 5090", vram: "32 GB", vendor: "nvidia" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
     groupHardware: false,
@@ -70,10 +80,10 @@ export const config = (() => {
           ...["cuda", "b200", "xeon"].map((hw) => ({
             ...defaults, hw, id: hw + "-documented", default: true, unverified: true,
           })),
-          ...["nf4", "fp8"].map((checkpoint) => ({
-            ...defaults, hw: "h200", checkpoint, id: "h200-" + checkpoint,
+          ...["h200", "rtx5090"].flatMap((hw) => ["nf4", "fp8"].map((checkpoint) => ({
+            ...defaults, hw, checkpoint, id: hw + "-" + checkpoint,
             default: checkpoint === "nf4",
-          })),
+          }))),
         ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
@@ -102,7 +112,7 @@ export const config = (() => {
             : p.topology;
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
         const verified =
-          errors.length === 0 && s.hw === "h200" && ["fp8", "nf4"].includes(s.checkpoint);
+          errors.length === 0 && ["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint);
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
@@ -180,7 +190,7 @@ export const config = (() => {
               output_format: "png",
               size: "1024x1024",
               seed: 0,
-              ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: "V4_QUALITY_48" } : {}),
+              ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: s.hw === "rtx5090" ? "V4_DEFAULT_20" : "V4_QUALITY_48" } : {}),
             },
             null,
             2,
