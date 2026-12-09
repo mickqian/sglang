@@ -602,6 +602,9 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         super().__init__(config, hf_config, **kwargs)
         cfg = self.config
         use_weight_only_fp8_linears = config.use_weight_only_fp8_linears
+        self._use_model_dtype_for_rope = config.use_model_dtype_for_rope and (
+            quant_config is None or quant_config.get_name() == "bitsandbytes"
+        )
         hidden_size = cfg.num_attention_heads * cfg.attention_head_dim
         self.hidden_size = hidden_size
         self.num_attention_heads = cfg.num_attention_heads
@@ -670,22 +673,26 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         )
 
     def post_load_weights(self) -> None:
-        if not self.rotary_emb.inv_freq.is_meta:
-            return
-        cfg = self.config
-        inv_freq = 1.0 / (
-            cfg.rope_theta
-            ** (
-                torch.arange(
-                    0,
-                    cfg.attention_head_dim,
-                    2,
-                    dtype=torch.float32,
-                    device=self.input_proj.weight.device,
+        inv_freq = self.rotary_emb.inv_freq
+        if inv_freq.is_meta:
+            cfg = self.config
+            inv_freq = 1.0 / (
+                cfg.rope_theta
+                ** (
+                    torch.arange(
+                        0,
+                        cfg.attention_head_dim,
+                        2,
+                        dtype=torch.float32,
+                        device=self.embed_image_indicator.weight.device,
+                    )
+                    / cfg.attention_head_dim
                 )
-                / cfg.attention_head_dim
             )
-        )
+        if self._use_model_dtype_for_rope:
+            # At image positions starting at 65536, rounding before the
+            # position product changes the phase, even though RoPE runs in FP32.
+            inv_freq = inv_freq.to(self.embed_image_indicator.weight.dtype)
         self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def project_llm_features(

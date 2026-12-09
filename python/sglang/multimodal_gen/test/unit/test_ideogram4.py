@@ -203,6 +203,34 @@ def _fake_ideogram_pipeline(transformer, unconditional_transformer):
 
 
 class TestIdeogram4(unittest.TestCase):
+    def test_loaded_rope_matches_checkpoint_precision_at_image_positions(self):
+        position_ids = torch.tensor([[[65536, 65537, 65538]]])
+        for config, dtype in (
+            (Ideogram4DiTConfig(), torch.bfloat16),
+            (Ideogram4DistilledDiTConfig(), torch.float32),
+        ):
+            cfg = config.arch_config
+            cfg.num_layers = 0
+            with torch.device("meta"):
+                model = Ideogram4Transformer2DModel(config, {})
+            model.embed_image_indicator = torch.nn.Embedding(2, 1, dtype=torch.bfloat16)
+            reference = Qwen3VLTextRotaryEmbedding(
+                cfg.attention_head_dim, cfg.rope_theta, cfg.mrope_section
+            )
+            original = reference.inv_freq
+            reference = reference.to(dtype)
+            x = torch.empty((), dtype=torch.bfloat16)
+            expected = reference(x, position_ids)
+            for device in ("meta", "cpu"):
+                with self.subTest(config=type(config).__name__, buffer=device):
+                    model.rotary_emb.inv_freq = original.to(device)
+                    model.post_load_weights()
+                    self.assertEqual(model.rotary_emb.inv_freq.dtype, dtype)
+                    self.assertNotIn("inv_freq", model.rotary_emb.state_dict())
+                    actual = model.rotary_emb(x, position_ids)
+                    for result, target in zip(actual, expected):
+                        torch.testing.assert_close(result, target, rtol=0, atol=0)
+
     def test_lossless_norm_postprocess_preserves_cpu_reference(self):
         norm = Ideogram4RMSNorm(16, eps=1e-5)
         x = torch.randn(1, 7, 16)
