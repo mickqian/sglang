@@ -724,20 +724,19 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         if not self.rotary_emb.inv_freq.is_meta:
             return
         cfg = self.config
+        # Build the table on the CPU, as the reference does: CUDA's pow rounds
+        # some entries differently, and image positions start at 65536, which
+        # turns a last-place difference into a visible angle error.
         inv_freq = 1.0 / (
             cfg.rope_theta
             ** (
-                torch.arange(
-                    0,
-                    cfg.attention_head_dim,
-                    2,
-                    dtype=torch.float32,
-                    device=self.input_proj.weight.device,
-                )
+                torch.arange(0, cfg.attention_head_dim, 2, dtype=torch.float32)
                 / cfg.attention_head_dim
             )
         )
-        self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.rotary_emb.register_buffer(
+            "inv_freq", inv_freq.to(self.input_proj.weight.device), persistent=False
+        )
 
     def project_llm_features(
         self, llm_features: torch.Tensor, indicator: torch.Tensor
