@@ -268,14 +268,14 @@ _MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None)
 def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
     """MHA v4 for BF16 head dim 128, and for head dim 256 without LSE.
 
-    At head dim 256 fmha v3 falls back to its CK kernel; MHA v4 is 2.3-2.6x
-    faster at Ideogram 4.6's [1, 4-5.4k, 18, 256] on MI350X, with the same
-    error against an fp64 oracle. The head-dim-256 LSE is not measured here.
+    At head dim 256 fmha v3 falls back to its slower CK kernel. The MHA v4
+    head-dim-256 LSE has not been validated, so ring merges keep fmha v3.
     """
     if _MHA_V4 is None or q.dtype != torch.bfloat16:
         return False
     head_dim = q.shape[-1]
     return head_dim == 128 or (head_dim == _MHA_V4_HD256 and not return_lse)
+
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
