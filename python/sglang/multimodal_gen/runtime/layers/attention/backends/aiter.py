@@ -261,6 +261,21 @@ def _load_mha_v4():
 
 
 _MHA_V4 = _load_mha_v4()
+# aiter builds before the head-dim-256 kernels lack the constant
+_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None)
+
+
+def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
+    """MHA v4 for BF16 head dim 128, and for head dim 256 without LSE.
+
+    At head dim 256 fmha v3 falls back to its CK kernel; MHA v4 is 2.3-2.6x
+    faster at Ideogram 4.6's [1, 4-5.4k, 18, 256] on MI350X, with the same
+    error against an fp64 oracle. The head-dim-256 LSE is not measured here.
+    """
+    if _MHA_V4 is None or q.dtype != torch.bfloat16:
+        return False
+    head_dim = q.shape[-1]
+    return head_dim == 128 or (head_dim == _MHA_V4_HD256 and not return_lse)
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
@@ -298,8 +313,8 @@ def _tail_split_rows(
 def _flash(q, k, v, softmax_scale, return_lse=False, out=None):
     """Non-causal BSHD attention, written into ``out`` when given; with
     return_lse also the [B, H, S] softmax LSE. q/k/v need a unit-stride head
-    dim only. MHA v4 for BF16 head dim 128, else fmha v3."""
-    if _MHA_V4 is not None and q.dtype == torch.bfloat16 and q.shape[-1] == 128:
+    dim only. MHA v4 where _mha_v4_takes, else fmha v3."""
+    if _mha_v4_takes(q, return_lse):
         bf16 = _MHA_V4.AttentionFormat.BF16
         none = _MHA_V4.AttentionScaleMode.NONE
         # the descale operands are unused for BF16; aiter takes any tensor there
@@ -582,6 +597,13 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            query.shape[-1] == _MHA_V4_HD256
+            and not self.causal
+            and self.dropout_p == 0.0
+            and _mha_v4_takes(query, return_lse)
+        ):
+            return _flash(query, key, value, self.softmax_scale)
         output = aiter.flash_attn_func(
             query,
             key,
